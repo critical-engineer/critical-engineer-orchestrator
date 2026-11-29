@@ -564,7 +564,8 @@ def test_the_check_workspace_is_shared_back_before_ceo_cleans_it(setup):
     sandbox = SharingSandbox()
     ex = executor(setup, FakeWorker(files={"hello.txt": "hello\n"}), check_sandbox=sandbox)
     ex.run_task(plan(setup), TASK)
-    assert [p.name for p in sandbox.shared] == ["1.1-1-check"]
+    names = [p.name for p in sandbox.shared]
+    assert names[0] == "1.1-1-check" and names[-1] == "work"  # the check, then the whole area before cleanup
 
 
 def test_the_worker_workspace_is_shared_back_before_copy_back(setup):
@@ -576,7 +577,8 @@ def test_the_worker_workspace_is_shared_back_before_copy_back(setup):
 
     worker = SandboxedWorker(files={"hello.txt": "hello\n"}, sandbox=sandbox)
     executor(setup, worker).run_task(plan(setup), TASK)
-    assert [p.name for p in sandbox.shared] == ["1.1-1"]
+    names = [p.name for p in sandbox.shared]
+    assert names[0] == "1.1-1" and names[-1] == "work"  # the attempt, then the whole area before cleanup
 
 
 def test_a_failed_attempt_names_the_file_and_keeps_the_workers_words(setup, monkeypatch):
@@ -660,3 +662,39 @@ def test_older_failures_without_a_number_get_no_label(setup):
     assert ex.run_task(plan(setup), TASK) == "gate:escalation"
     message = channel.sent[-1]
     assert "- old failure" in message and "- Attempt 2: check failed" in message
+
+
+
+def test_the_worker_sees_no_earlier_workspace(setup):
+    # Attempt 1 of the hosted run left .../1.1-1; attempt 5's worker read it,
+    # opencode refused (external_directory) and ended the session.
+    seen = []
+
+    @dataclass
+    class Looking(FakeWorker):
+        def run(self, prompt, workdir):
+            seen.append(sorted(p.name for p in Path(workdir).parent.iterdir()))
+            return super().run(prompt, workdir)
+
+    old = setup["tmp"] / "work" / "demo" / "1.1-9"
+    (old / "tests").mkdir(parents=True)
+    (old / "tests" / "stale.py").write_text("x\n")
+    (setup["tmp"] / "work" / "other-plan" / "2.1-3").mkdir(parents=True)
+    ex = executor(setup, Looking(files={"hello.txt": "nope\n"}), max_attempts=3)
+    ex.run_task(plan(setup), TASK)
+    assert seen == [["1.1-1"]]                          # this attempt sees only its own workspace
+    assert list((setup["tmp"] / "work").iterdir()) == []  # and nothing is left afterwards
+
+
+def test_an_attempt_fails_if_old_workspaces_cant_be_removed(setup, monkeypatch):
+    import ceo.execute
+
+    (setup["tmp"] / "work" / "demo" / "1.1-1").mkdir(parents=True)
+    monkeypatch.setattr(ceo.execute.shutil, "rmtree", lambda *a, **k: None)  # nothing can be removed
+    worker = FakeWorker(files={"hello.txt": "hello\n"})
+    ex = executor(setup, worker, max_attempts=3)
+    assert ex.run_task(plan(setup), TASK) == "retry"
+    assert worker.prompts == []                         # the worker never ran next to old work
+    reason = setup["conn"].execute(
+        "SELECT json_extract(detail, '$.reason') FROM events WHERE kind = 'task.attempt_failed'").fetchone()[0]
+    assert "couldn't remove old workspaces" in reason

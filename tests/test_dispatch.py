@@ -452,3 +452,23 @@ def test_earlier_commentary_doesnt_hide_a_silent_final_step(tmp_path):
 def test_a_final_step_with_text_is_a_finished_session():
     events = parse_opencode_events(FIXTURE.read_text())
     assert events["final_text"] and events["finish"] == "stop"
+
+
+
+def test_stderr_colour_codes_are_stripped(tmp_path):
+    class Coloured(Sandbox):
+        def run(self, argv, *, cwd, timeout, env=None, **kw):
+            stderr = "\x1b[93m\x1b[1m! \x1b[0mpermission requested: external_directory (/x/*); auto-rejecting\n"
+            return subprocess.CompletedProcess(argv, 0, _events({"type": "step_finish", "part": {"reason": "tool-calls"}}), stderr)
+
+    [error] = OpencodeWorker(sandbox=Coloured(user=None)).run("p", tmp_path).errors
+    assert "\x1b" not in error and error.endswith("stderr: ! permission requested: external_directory (/x/*); auto-rejecting")
+
+
+def test_stderr_is_stripped_on_a_failed_exit_too_including_colon_codes(tmp_path):
+    class Failing(Sandbox):
+        def run(self, argv, *, cwd, timeout, env=None, **kw):
+            return subprocess.CompletedProcess(argv, 1, "", "\x1b[38:2::255:0:0merror\x1b[0m: boom\n")
+
+    [error] = OpencodeWorker(sandbox=Failing(user=None)).run("p", tmp_path).errors
+    assert error == "exit 1: error: boom"
