@@ -114,11 +114,11 @@ class Executor:
                 feedback=self._feedback(plan["id"], task.id),
             )
             result = worker.run(prompt, workdir)
-            self._share(getattr(worker, "sandbox", None), workdir)
             # The cost is known now; record it before anything else can fail,
             # so the budget always counts it.
             with conn:
                 conn.execute("UPDATE runs SET cost_usd = ? WHERE id = ?", (result.cost_usd, run_id))
+            self._share(getattr(worker, "sandbox", None), workdir)
             if result.ok:
                 sha = commit_result(
                     self.repo, base, workdir,
@@ -253,13 +253,15 @@ class Executor:
         return "completed"
 
     def _failed(self, plan: sqlite3.Row, task: TaskSpec, reason: str, *, output: str = "") -> str:
-        detail = {"reason": reason}
-        if output:
-            detail["output_tail"] = output[-_WORKER_TAIL:]  # why it failed, for the engineer
-        record_event(self.conn, "task.attempt_failed", plan_id=plan["id"], task_id=task.id, detail=detail)
         attempts = self.conn.execute(
             "SELECT attempts FROM tasks WHERE plan_id = ? AND id = ?", (plan["id"], task.id)
         ).fetchone()[0]
+        # The attempt's own number: not every attempt ends in a failure (a
+        # denied gate schedules the next one), so counting failures would lie.
+        detail = {"reason": reason, "attempt": attempts}
+        if output:
+            detail["output_tail"] = output[-_WORKER_TAIL:]  # why it failed, for the engineer
+        record_event(self.conn, "task.attempt_failed", plan_id=plan["id"], task_id=task.id, detail=detail)
         if attempts < self.max_attempts:
             self._set_status(plan["id"], task.id, "pending")
             return "retry"
@@ -274,16 +276,19 @@ class Executor:
     def _escalation_summary(self, plan: sqlite3.Row, task: TaskSpec, attempts: int, model: str, output: str) -> str:
         """What the engineer needs to decide an escalation: the task, why each
         attempt failed, what the worker said last, and what each answer does."""
-        reasons = [
-            json.loads(row[0]).get("reason", "?")
+        failures = [
+            json.loads(row[0])
             for row in self.conn.execute(
                 "SELECT detail FROM events WHERE plan_id = ? AND task_id = ? AND kind = 'task.attempt_failed'"
                 " ORDER BY id DESC LIMIT ?",
                 (plan["id"], task.id, attempts),
             )
         ][::-1]
-        lines = [f"Task {task.id} failed {attempts} attempts on {model}: {_one_line(task.description, 160)}", ""]
-        lines += [f"- Attempt {n}: {_one_line(r, 300)}" for n, r in enumerate(reasons, 1)]
+        lines = [f"Task {task.id} needs a decision after {attempts} attempts (current model: {model}): "
+                 f"{_one_line(task.description, 160)}", ""]
+        for failure in failures:  # older records have no attempt number: no label rather than a wrong one
+            label = f"Attempt {failure['attempt']}: " if "attempt" in failure else ""
+            lines.append(f"- {label}{_one_line(failure.get('reason', '?'), 300)}")
         if output.strip():
             lines += ["", "The worker's last words:", _one_line(output.strip()[-300:], 300)]
         lines += ["", (f"approve: one more attempt on {self.escalation_model}" if self.escalation_model

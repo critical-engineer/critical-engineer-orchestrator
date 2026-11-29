@@ -601,7 +601,7 @@ def test_an_escalation_says_what_happened_and_what_each_answer_does(setup):
     ex.run_task(plan(setup), TASK)
     ex.run_task(plan(setup), TASK)
     message = channel.sent[-1]
-    assert "Task 1.1 failed 2 attempts on opencode/free: Write hello" in message
+    assert "Task 1.1 needs a decision after 2 attempts (current model: opencode/free): Write hello" in message
     assert "- Attempt 1: check failed" in message and "- Attempt 2: check failed" in message
     assert "I gave up early." in message
     assert "approve: one more attempt on the same model (no stronger model is configured)" in message
@@ -609,3 +609,50 @@ def test_an_escalation_says_what_happened_and_what_each_answer_does(setup):
     # One reply line, specific to a decision; no "Q<n>" placeholder.
     assert message.count("Reply:") == 1 and "Q<n>" not in message
     assert message.endswith("Reply: Q1 approve, or Q1 deny <reason>")
+
+
+
+def test_worker_cost_is_recorded_even_if_sharing_the_workspace_fails(setup):
+    class BrokenShare(Sandbox):
+        def share(self, path):
+            raise subprocess.TimeoutExpired(["chgrp"], 120)
+
+    @dataclass
+    class SandboxedWorker(FakeWorker):
+        sandbox: object = None
+
+    worker = SandboxedWorker(files={"hello.txt": "hello\n"}, cost=0.42, sandbox=BrokenShare(user=None))
+    assert executor(setup, worker, max_attempts=2).run_task(plan(setup), TASK) == "retry"
+    assert setup["conn"].execute("SELECT cost_usd FROM runs").fetchone()[0] == 0.42
+
+
+def test_an_escalation_numbers_attempts_as_they_ran(setup):
+    # Attempt 1 ends at an assumption gate (denied, so no failure is
+    # recorded); attempts 2 and 3 fail their check. They are 2 and 3, not 1 and 2.
+    channel = FakeChannel()
+    worker = FakeWorker(files={"hello.txt": "hello\n"}, text="Done.\nASSUMPTIONS:\n- port 1 is free")
+    ex = executor(setup, worker, max_attempts=3, channel=channel)
+    assert ex.run_task(plan(setup), TASK) == "gate:unsanctioned_assumption"
+    decide_gate(setup["conn"], gates(setup)[0]["id"], "denied", route="chat", identity=ME, engineer=ENGINEER,
+                reason="don't assume ports")
+    ex.resolve_gates(plan(setup), {"1.1": TASK})
+    worker.files, worker.text = {"hello.txt": "nope\n"}, "Done.\nASSUMPTIONS: none"
+    assert ex.run_task(plan(setup), TASK) == "retry"
+    assert ex.run_task(plan(setup), TASK) == "gate:escalation"
+    message = channel.sent[-1]
+    assert "- Attempt 2: check failed" in message and "- Attempt 3: check failed" in message
+    assert "Attempt 1:" not in message
+
+
+def test_older_failures_without_a_number_get_no_label(setup):
+    from ceo.ledger import record_event
+
+    channel = FakeChannel()
+    ex = executor(setup, FakeWorker(files={"hello.txt": "nope\n"}), max_attempts=2, channel=channel)
+    ex.run_task(plan(setup), TASK)
+    # A failure recorded before attempt numbers were stored.
+    setup["conn"].execute("DELETE FROM events WHERE kind = 'task.attempt_failed'")
+    record_event(setup["conn"], "task.attempt_failed", plan_id=1, task_id="1.1", detail={"reason": "old failure"})
+    ex.run_task(plan(setup), TASK)
+    message = channel.sent[-1]
+    assert "- old failure" in message and "- Attempt 2: check failed" in message
