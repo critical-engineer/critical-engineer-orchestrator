@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -393,3 +394,61 @@ def test_copy_back_fails_loudly_on_a_directory_it_cant_read(repo, tmp_path):
             commit_result(repo, base, work, branch="ceo/plan/1.1", message="1.1")
     finally:
         hidden.chmod(0o755)
+
+
+
+def _events(*lines):
+    return "\n".join(json.dumps(line) for line in lines)
+
+
+def test_a_session_that_ends_early_says_how(tmp_path):
+    # The free model sometimes stopped after ~20s with no final message; that
+    # must not look like a worker that ignored the ASSUMPTIONS: contract.
+    class Fixed(Sandbox):
+        def run(self, argv, *, cwd, timeout, env=None, **kw):
+            return subprocess.CompletedProcess(argv, 0, self.stdout, "provider said no\n")
+
+    early = _events({"type": "step_start"}, {"type": "tool_use", "part": {"tool": "read"}},
+                    {"type": "step_finish", "part": {"reason": "tool-calls", "cost": 0}})
+    sandbox = Fixed(user=None)
+    object.__setattr__(sandbox, "stdout", early)
+    result = OpencodeWorker(sandbox=sandbox).run("p", tmp_path)
+    assert not result.ok
+    assert result.errors == ["the session ended with 'tool-calls' after 1 steps and 1 tool calls; stderr: provider said no"]
+
+    silent = _events({"type": "step_start"}, {"type": "step_finish", "part": {"reason": "stop", "cost": 0}})
+    object.__setattr__(sandbox, "stdout", silent)
+    result = OpencodeWorker(sandbox=sandbox).run("p", tmp_path)
+    assert result.errors == ["the session ended without a final message after 1 steps and 0 tool calls; stderr: provider said no"]
+
+
+def test_a_finished_session_is_not_flagged():
+    events = parse_opencode_events(FIXTURE.read_text())
+    assert (events["finish"], events["steps"]) == ("stop", 2)
+
+
+
+def test_earlier_commentary_doesnt_hide_a_silent_final_step(tmp_path):
+    # opencode emits text from every step: "Let me inspect" in a tool-calling
+    # step must not count as the final message.
+    stdout = _events(
+        {"type": "step_start"}, {"type": "text", "part": {"text": "Let me inspect the plan."}},
+        {"type": "tool_use", "part": {"tool": "read"}},
+        {"type": "step_finish", "part": {"reason": "tool-calls", "cost": 0}},
+        {"type": "step_start"}, {"type": "step_finish", "part": {"reason": "stop", "cost": 0}},
+    )
+    events = parse_opencode_events(stdout)
+    assert events["text"] == "Let me inspect the plan."   # kept for diagnostics
+    assert events["final_text"] == ""
+
+    class Fixed(Sandbox):
+        def run(self, argv, *, cwd, timeout, env=None, **kw):
+            return subprocess.CompletedProcess(argv, 0, stdout, "")
+
+    result = OpencodeWorker(sandbox=Fixed(user=None)).run("p", tmp_path)
+    assert result.errors == ["the session ended without a final message after 2 steps and 1 tool calls"]
+
+
+def test_a_final_step_with_text_is_a_finished_session():
+    events = parse_opencode_events(FIXTURE.read_text())
+    assert events["final_text"] and events["finish"] == "stop"

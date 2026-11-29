@@ -220,7 +220,8 @@ class WorkResult:
 
 def parse_opencode_events(stdout: str) -> dict:
     """Read ``opencode run --format json`` output. Non-JSON lines (logs) are skipped."""
-    texts, tools, errors, cost = [], [], [], 0.0
+    texts, tools, errors, cost, finishes = [], [], [], 0.0, []
+    step_texts: list[str] = []  # text of the current step; opencode emits every step's text
     for line in stdout.splitlines():
         line = line.strip()
         if not line.startswith("{"):
@@ -233,11 +234,15 @@ def parse_opencode_events(stdout: str) -> dict:
             continue
         part = event.get("part") if isinstance(event.get("part"), dict) else {}
         kind = event.get("type")
-        if kind == "text" and isinstance(part.get("text"), str):
+        if kind == "step_start":
+            step_texts = []
+        elif kind == "text" and isinstance(part.get("text"), str):
             texts.append(part["text"])
+            step_texts.append(part["text"])
         elif kind == "tool_use" and isinstance(part.get("tool"), str):
             tools.append(part["tool"])
         elif kind == "step_finish":
+            finishes.append(part.get("reason") if isinstance(part.get("reason"), str) else None)
             step_cost = part.get("cost")
             if isinstance(step_cost, (int, float)) and step_cost >= 0:
                 cost += float(step_cost)
@@ -245,7 +250,20 @@ def parse_opencode_events(stdout: str) -> dict:
             error = event.get("error") if isinstance(event.get("error"), dict) else {}
             data = error.get("data") if isinstance(error.get("data"), dict) else {}
             errors.append(str(data.get("message") or error.get("name") or "unknown error"))
-    return {"text": "\n".join(texts).strip(), "tools": tools, "errors": errors, "cost": cost}
+    return {
+        "text": "\n".join(texts).strip(), "tools": tools, "errors": errors, "cost": cost,
+        "steps": len(finishes), "finish": finishes[-1] if finishes else None,
+        "final_text": "\n".join(step_texts).strip(),  # the last step's own text
+    }
+
+
+def _ended_early(events: dict) -> str | None:
+    shape = f"after {events['steps']} steps and {len(events['tools'])} tool calls"
+    if events["finish"] not in (None, "stop"):
+        return f"the session ended with '{events['finish']}' {shape}"
+    if not events["final_text"]:
+        return f"the session ended without a final message {shape}"
+    return None
 
 
 def parse_assumptions(text: str) -> tuple[bool, list[str]]:
@@ -307,6 +325,14 @@ class OpencodeWorker:
         errors = list(events["errors"])
         if result.returncode != 0 and not errors:
             errors.append(f"exit {result.returncode}: {result.stderr.strip()[-500:]}")
+        if not errors:
+            # A finished session's last step ends with "stop" and leaves a final
+            # message. Anything else ended early: say how, instead of letting it
+            # look like a worker that ignored the contract.
+            ended = _ended_early(events)
+            if ended:
+                stderr = result.stderr.strip()[-300:]
+                errors.append(ended + (f"; stderr: {stderr}" if stderr else ""))
         reported, assumptions = parse_assumptions(events["text"])
         return WorkResult(
             exit_code=result.returncode,
