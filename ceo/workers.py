@@ -221,6 +221,7 @@ class WorkResult:
 def parse_opencode_events(stdout: str) -> dict:
     """Read ``opencode run --format json`` output. Non-JSON lines (logs) are skipped."""
     texts, tools, errors, cost, finishes = [], [], [], 0.0, []
+    step_texts: list[str] = []  # text of the current step; opencode emits every step's text
     for line in stdout.splitlines():
         line = line.strip()
         if not line.startswith("{"):
@@ -233,8 +234,11 @@ def parse_opencode_events(stdout: str) -> dict:
             continue
         part = event.get("part") if isinstance(event.get("part"), dict) else {}
         kind = event.get("type")
-        if kind == "text" and isinstance(part.get("text"), str):
+        if kind == "step_start":
+            step_texts = []
+        elif kind == "text" and isinstance(part.get("text"), str):
             texts.append(part["text"])
+            step_texts.append(part["text"])
         elif kind == "tool_use" and isinstance(part.get("tool"), str):
             tools.append(part["tool"])
         elif kind == "step_finish":
@@ -249,6 +253,7 @@ def parse_opencode_events(stdout: str) -> dict:
     return {
         "text": "\n".join(texts).strip(), "tools": tools, "errors": errors, "cost": cost,
         "steps": len(finishes), "finish": finishes[-1] if finishes else None,
+        "final_text": "\n".join(step_texts).strip(),  # the last step's own text
     }
 
 
@@ -256,7 +261,7 @@ def _ended_early(events: dict) -> str | None:
     shape = f"after {events['steps']} steps and {len(events['tools'])} tool calls"
     if events["finish"] not in (None, "stop"):
         return f"the session ended with '{events['finish']}' {shape}"
-    if not events["text"]:
+    if not events["final_text"]:
         return f"the session ended without a final message {shape}"
     return None
 
