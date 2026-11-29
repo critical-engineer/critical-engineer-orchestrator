@@ -648,11 +648,15 @@ def test_older_failures_without_a_number_get_no_label(setup):
     from ceo.ledger import record_event
 
     channel = FakeChannel()
-    ex = executor(setup, FakeWorker(files={"hello.txt": "nope\n"}), max_attempts=2, channel=channel)
-    ex.run_task(plan(setup), TASK)
-    # A failure recorded before attempt numbers were stored.
-    setup["conn"].execute("DELETE FROM events WHERE kind = 'task.attempt_failed'")
+    worker = FakeWorker(files={"hello.txt": "hello\n"}, text="Done.\nASSUMPTIONS:\n- x")
+    ex = executor(setup, worker, max_attempts=2, channel=channel)
+    ex.run_task(plan(setup), TASK)                 # attempt 1: a gate, denied (no failure recorded)
+    decide_gate(setup["conn"], gates(setup)[0]["id"], "denied", route="chat", identity=ME, engineer=ENGINEER,
+                reason="no")
+    ex.resolve_gates(plan(setup), {"1.1": TASK})
+    # A failure recorded before attempt numbers were stored (the ledger is append-only).
     record_event(setup["conn"], "task.attempt_failed", plan_id=1, task_id="1.1", detail={"reason": "old failure"})
-    ex.run_task(plan(setup), TASK)
+    worker.files, worker.text = {"hello.txt": "nope\n"}, "Done.\nASSUMPTIONS: none"
+    assert ex.run_task(plan(setup), TASK) == "gate:escalation"
     message = channel.sent[-1]
     assert "- old failure" in message and "- Attempt 2: check failed" in message
