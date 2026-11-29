@@ -33,7 +33,15 @@ from ceo.ledger import append_event, record_event
 from ceo.notify import Channel, ChannelError, notify
 from ceo.questions import ask_gate
 from ceo.workers import Sandbox, build_prompt
-from ceo.workspace import branch_tip, commit_result, export, fast_forward, is_ancestor, set_branch
+from ceo.workspace import (
+    WorkspaceError,
+    branch_tip,
+    commit_result,
+    export,
+    fast_forward,
+    is_ancestor,
+    set_branch,
+)
 
 _OUTPUT_LIMIT = 20_000  # characters of check output kept as evidence
 
@@ -103,7 +111,7 @@ class Executor:
         result, sha, check_exit, output, unchanged = None, None, None, "", False
         try:
             workdir = self.work_root / change / f"{task.id}-{attempt}"
-            shutil.rmtree(workdir, ignore_errors=True)
+            self._clear_work_root()  # the worker sees its own workspace, nothing older
             workdir.parent.mkdir(parents=True, exist_ok=True)
             export(self.repo, base, workdir)
             prompt = build_prompt(
@@ -142,6 +150,13 @@ class Executor:
             # str(exc) carries the path of an OSError; repr() doesn't.
             return self._failed(plan, task, f"the attempt raised {type(exc).__name__}: {exc}"[:500],
                                 output=result.text if result else "")
+        finally:
+            # Evidence lives in the commit and the ledger, not in old workspaces.
+            # Best effort: the next attempt's strict clear enforces it.
+            try:
+                self._clear_work_root(strict=False)
+            except Exception:  # noqa: BLE001 - cleanup must never replace the outcome
+                pass
 
         self._finish_run(run_id, sha, check_exit, output)
 
@@ -333,6 +348,27 @@ class Executor:
             " AND json_extract(payload, '$.definition_hash') IS ?",
             (plan["id"], task_id, plan["approved_sha"], definition),
         ).fetchone() is not None
+
+    def _clear_work_root(self, *, strict: bool = True) -> None:
+        """Remove every workspace in the work area.
+
+        A worker that can see an earlier attempt's (or another task's) workspace
+        may read it: that leaks work across attempts and tasks, and opencode
+        refuses such a read outside its directory and ends the session. Files
+        the worker made are shared back first, so CEO can remove them.
+        """
+        if not self.work_root.is_dir():
+            return
+        for sandbox in {id(s): s for s in (getattr(self.worker, "sandbox", None), self.check_sandbox)}.values():
+            self._share(sandbox, self.work_root)
+        for entry in self.work_root.iterdir():
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                entry.unlink(missing_ok=True)
+        left = sorted(str(p) for p in self.work_root.iterdir())
+        if left and strict:
+            raise WorkspaceError(f"couldn't remove old workspaces: {', '.join(left[:3])}")
 
     @staticmethod
     def _share(sandbox: Sandbox | None, path: Path) -> None:

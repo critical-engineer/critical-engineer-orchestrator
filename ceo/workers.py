@@ -257,6 +257,9 @@ def parse_opencode_events(stdout: str) -> dict:
     }
 
 
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")  # terminal colour codes in opencode's stderr
+
+
 def _ended_early(events: dict) -> str | None:
     shape = f"after {events['steps']} steps and {len(events['tools'])} tool calls"
     if events["finish"] not in (None, "stop"):
@@ -331,7 +334,7 @@ class OpencodeWorker:
             # look like a worker that ignored the contract.
             ended = _ended_early(events)
             if ended:
-                stderr = result.stderr.strip()[-300:]
+                stderr = _ANSI.sub("", result.stderr).strip()[-300:]
                 errors.append(ended + (f"; stderr: {stderr}" if stderr else ""))
         reported, assumptions = parse_assumptions(events["text"])
         return WorkResult(
