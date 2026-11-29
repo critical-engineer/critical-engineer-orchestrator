@@ -67,6 +67,30 @@ fi
 install -d -o ceo -g ceo-share -m 2770 /srv/ceo/work
 install -d -o root -g ceo -m 0750 /etc/ceo
 
+say "stopping CEO while it is updated and the sandbox is checked"
+# The checks below kill every worker process; CEO must not be running a task.
+# Stopped before anything changes: CEO's code is replaced below, and
+# ceo.service requires the firewall, so restarting the firewall would
+# restart a running CEO.
+# stop_ceo: stop CEO and confirm it has stopped. Fails if the stop fails or
+# the state can't be confirmed (a failed status query isn't "stopped").
+stop_ceo() {
+  local state
+  systemctl stop ceo.service || return 1
+  state=$(systemctl is-active ceo.service 2>/dev/null) || true
+  [ "$state" = inactive ] || [ "$state" = failed ]
+}
+# Not started at boot until the checks below pass (a failed check leaves it
+# disabled, so a reboot can't start an unchecked CEO). On a first install
+# there is no unit yet, so nothing to stop.
+if [ -f /etc/systemd/system/ceo.service ]; then
+  systemctl disable ceo.service 2>/dev/null || true
+  if ! stop_ceo; then
+    echo "couldn't stop ceo.service or confirm it stopped; not running the checks, which kill worker processes." >&2
+    exit 1
+  fi
+fi
+
 say "CEO code in /opt/ceo ($REF)"
 if [ -d /opt/ceo/.git ]; then
   git -C /opt/ceo fetch -q origin
@@ -127,24 +151,6 @@ install -o root -g root -m 0644 /opt/ceo/deploy/ceo.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now ceo-firewall.service
 systemctl restart ceo-firewall.service
-
-say "service (stopped while the sandbox is checked)"
-# The checks below kill every worker process; CEO must not be running a task.
-# stop_ceo: stop CEO and confirm it has stopped. Fails if the stop fails or
-# the state can't be confirmed (a failed status query isn't "stopped").
-stop_ceo() {
-  local state
-  systemctl stop ceo.service || return 1
-  state=$(systemctl is-active ceo.service 2>/dev/null) || true
-  [ "$state" = inactive ] || [ "$state" = failed ]
-}
-# Not started at boot until the checks below pass (a failed check leaves it
-# disabled, so a reboot can't start an unchecked CEO).
-systemctl disable ceo.service 2>/dev/null || true
-if ! stop_ceo; then
-  echo "couldn't stop ceo.service or confirm it stopped; not running the checks, which kill worker processes." >&2
-  exit 1
-fi
 
 say "checking the sandbox from the worker's side"
 fail=0

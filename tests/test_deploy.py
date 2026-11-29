@@ -100,6 +100,11 @@ def test_setup_keeps_ceo_stopped_until_the_sandbox_checks_pass():
     disable = script.index("systemctl disable ceo.service")
     enable = script.index("systemctl enable ceo.service")
     assert disable < script.index("if ! stop_ceo; then") and checks < enable < start
+    # Stopped before the firewall restarts: ceo.service requires the firewall,
+    # so a firewall restart would otherwise restart a running CEO.
+    assert script.index("if ! stop_ceo; then") < script.index("systemctl restart ceo-firewall.service")
+    # ... and before its code is replaced.
+    assert script.index("if ! stop_ceo; then") < script.index('say "CEO code in /opt/ceo')
     assert script.count("systemctl enable ceo.service") == 1
     # A stop that didn't take aborts before any check can kill a live task.
     guard = script.index("if ! stop_ceo; then")
