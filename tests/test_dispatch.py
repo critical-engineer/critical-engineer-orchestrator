@@ -463,3 +463,12 @@ def test_stderr_colour_codes_are_stripped(tmp_path):
 
     [error] = OpencodeWorker(sandbox=Coloured(user=None)).run("p", tmp_path).errors
     assert "\x1b" not in error and error.endswith("stderr: ! permission requested: external_directory (/x/*); auto-rejecting")
+
+
+def test_stderr_is_stripped_on_a_failed_exit_too_including_colon_codes(tmp_path):
+    class Failing(Sandbox):
+        def run(self, argv, *, cwd, timeout, env=None, **kw):
+            return subprocess.CompletedProcess(argv, 1, "", "\x1b[38:2::255:0:0merror\x1b[0m: boom\n")
+
+    [error] = OpencodeWorker(sandbox=Failing(user=None)).run("p", tmp_path).errors
+    assert error == "exit 1: error: boom"

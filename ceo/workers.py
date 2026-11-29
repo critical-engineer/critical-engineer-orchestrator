@@ -257,7 +257,12 @@ def parse_opencode_events(stdout: str) -> dict:
     }
 
 
-_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")  # terminal colour codes in opencode's stderr
+# Terminal control sequences in opencode's stderr (colours use ; or : between parameters).
+_ANSI = re.compile(r"\x1b\[[0-9;:?]*[ -/]*[@-~]")
+
+
+def _clean(stderr: str) -> str:
+    return _ANSI.sub("", stderr).strip()
 
 
 def _ended_early(events: dict) -> str | None:
@@ -327,14 +332,14 @@ class OpencodeWorker:
         events = parse_opencode_events(result.stdout)
         errors = list(events["errors"])
         if result.returncode != 0 and not errors:
-            errors.append(f"exit {result.returncode}: {result.stderr.strip()[-500:]}")
+            errors.append(f"exit {result.returncode}: {_clean(result.stderr)[-500:]}")
         if not errors:
             # A finished session's last step ends with "stop" and leaves a final
             # message. Anything else ended early: say how, instead of letting it
             # look like a worker that ignored the contract.
             ended = _ended_early(events)
             if ended:
-                stderr = _ANSI.sub("", result.stderr).strip()[-300:]
+                stderr = _clean(result.stderr)[-300:]
                 errors.append(ended + (f"; stderr: {stderr}" if stderr else ""))
         reported, assumptions = parse_assumptions(events["text"])
         return WorkResult(
