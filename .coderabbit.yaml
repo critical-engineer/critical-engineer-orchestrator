@@ -1,0 +1,7 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# CodeRabbit is the second review: another reviewer runs on every push, and
+# CodeRabbit reviews only when asked, with "@coderabbitai review" or
+# "@coderabbitai full review" on the pull request.
+reviews:
+  auto_review:
+    enabled: false
