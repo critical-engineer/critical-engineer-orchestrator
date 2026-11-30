@@ -20,8 +20,7 @@ tasks:
     depends_on: ["2.1"]
     # Changes the executor and the loop.
     blast_radius: high
-    check: "python -m pytest tests/test_checks.py tests/test_run.py tests/test_review_pr.py tests/test_publish.py -q"
-  "4.1":
-    depends_on: ["2.1"]
-    blast_radius: low
-    check: "grep -qi 'draft' docs/hosting.md && grep -qi 'review' docs/hosting.md"
+    check: >-
+      python -m pytest tests/test_checks.py tests/test_run.py tests/test_review_pr.py tests/test_publish.py -q &&
+      grep -qi 'draft pull request' docs/hosting.md && grep -qi 'ready for review' docs/hosting.md &&
+      grep -qi 'built on' docs/hosting.md && grep -qi 'decided in chat' docs/hosting.md

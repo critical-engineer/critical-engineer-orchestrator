@@ -12,8 +12,10 @@ Q6). Code review belongs in a pull request: a diff, inline comments and history 
 - The first time a plan has a commit for the engineer to review, CEO opens the plan's pull
   request as a **draft**. It is the plan's one pull request (the one publish-results opens),
   opened earlier, not a temporary one.
-- While a review gate is open, the plan's branch on GitHub shows the approved work plus the
-  commit under review. When the gate is decided, it shows the approved work again.
+- While a review gate is open, the plan's branch on GitHub shows the approved work plus one
+  gated commit: the oldest open gate's, if it is built on that approved work. When the gate is
+  decided, the branch shows the approved work again, plus the next waiting gate's commit if it
+  qualifies. A gated commit built on older work is never shown; approving it runs the task again.
 - Every review gate's chat message links to that pull request.
 - When the plan completes, CEO marks the draft ready for review. The engineer merges it, as
   publish-results already intends.
@@ -24,6 +26,7 @@ Q6). Code review belongs in a pull request: a diff, inline comments and history 
 - `review-pull-request`: reviewing a gated commit in the plan's draft pull request, from the gate's chat message.
 
 ### Modified Capabilities
+- `result-publishing`: the plan's pull request may already exist as a draft when the plan completes; publishing reuses it and marks it ready for review.
 
 ## Impact
 

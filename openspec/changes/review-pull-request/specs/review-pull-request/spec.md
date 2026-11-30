@@ -6,7 +6,7 @@ Let the engineer review every gated commit in the plan's one pull request, reach
 ## ADDED Requirements
 
 ### Requirement: Review gates link to the plan's draft pull request
-When a gate that covers a commit opens (`high_radius`, or `unsanctioned_assumption` with a commit), CEO SHALL show that commit in the plan's pull request and link to it from the gate's chat message.
+When a gate that covers a commit opens (`high_radius`, or `unsanctioned_assumption` with a commit), CEO SHALL link the gate's chat message to the plan's pull request, and SHALL show the gate's commit there while it is the oldest open review gate whose commit descends from the current integration tip.
 
 #### Scenario: First review gate of a plan
 - **WHEN** the first review gate of a plan opens and a real publisher is configured
@@ -40,8 +40,8 @@ The branch on GitHub SHALL hold only approved work plus, at most, the exact comm
 
 #### Scenario: Two review gates open
 - **WHEN** two review gates of a plan are open at once
-- **THEN** the branch shows the older gate's commit, unchanged
-- **AND** the newer gate's commit is shown once the older gate is decided
+- **THEN** the branch shows the older gate's commit, unchanged, if it descends from the integration tip
+- **AND** the newer gate's commit is shown once the older gate is decided, if it still descends from the integration tip then
 
 #### Scenario: Gated commit built on older work
 - **WHEN** an open review gate's commit doesn't descend from the current integration tip
