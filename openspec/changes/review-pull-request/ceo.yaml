@@ -1,0 +1,27 @@
+# CEO execution metadata for review-pull-request. One entry per task in tasks.md.
+# Checks run as the worker, in a clean export of the task's commit, with CEO's
+# venv (pytest, pyyaml) first on PATH.
+tasks:
+  "1.1":
+    depends_on: []
+    # The engineer signs off what "done" means before anything is built.
+    blast_radius: high
+    check: >-
+      test -f tests/test_review_pr.py &&
+      python -c "import ast,sys; t=ast.parse(open('tests/test_review_pr.py').read());
+      n=sum(isinstance(f,ast.FunctionDef) and f.name.startswith('test_') for f in ast.walk(t));
+      sys.exit(0 if n>=10 else 1)"
+  "2.1":
+    depends_on: ["1.1"]
+    # Handles the token: the engineer reviews the implementation too.
+    blast_radius: high
+    check: "python -m pytest tests/test_review_pr.py tests/test_publish.py -q"
+  "3.1":
+    depends_on: ["2.1"]
+    # Changes the executor and the loop.
+    blast_radius: high
+    check: "python -m pytest tests/test_checks.py tests/test_run.py tests/test_review_pr.py tests/test_publish.py -q"
+  "4.1":
+    depends_on: ["2.1"]
+    blast_radius: low
+    check: "grep -qi 'draft' docs/hosting.md && grep -qi 'review' docs/hosting.md"
