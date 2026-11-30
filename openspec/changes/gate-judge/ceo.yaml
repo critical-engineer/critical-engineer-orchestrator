@@ -15,21 +15,25 @@ tasks:
     depends_on: ["1.1"]
     # Handles an API key and the automatic-decision policy.
     blast_radius: high
-    check: "python -m pytest tests/test_judge.py tests/test_budget.py -q"
+    check: >-
+      python -m pytest tests/test_judge.py tests/test_budget.py tests/test_deploy.py -q &&
+      for s in CEO_JUDGE_API_URL CEO_JUDGE_MODEL CEO_JUDGE_API_KEY CEO_JUDGE_MAX_DIFF CEO_JUDGE_MAX_TOKENS
+      CEO_JUDGE_PRICE_IN CEO_JUDGE_PRICE_OUT; do grep -q "$s" docs/hosting.md &&
+      grep -q "^ *echo \"$s=\"" scripts/setup-box.sh || exit 1; done
   "3.1":
     depends_on: ["2.1"]
     # Changes how every gate is asked.
     blast_radius: high
-    check: "python -m pytest tests/test_checks.py tests/test_run.py tests/test_judge.py -q"
+    check: >-
+      python -m pytest tests/test_checks.py tests/test_run.py tests/test_judge.py -q &&
+      grep -qi 'recommendation' docs/hosting.md
   "4.1":
     depends_on: ["3.1"]
     # Changes who can decide gates, and migrates the ledger.
     blast_radius: high
-    check: "python -m pytest tests/test_ledger.py tests/test_gates.py tests/test_run.py tests/test_judge.py -q"
-  "5.1":
-    depends_on: ["2.1"]
-    blast_radius: low
     check: >-
-      grep -q CEO_JUDGE_MODEL docs/hosting.md && grep -q CEO_JUDGE_AUTO docs/hosting.md &&
-      grep -q CEO_JUDGE_MODEL scripts/setup-box.sh && grep -qi judge README.md &&
-      python -m pytest tests/test_deploy.py -q
+      python -m pytest tests/test_ledger.py tests/test_gates.py tests/test_run.py tests/test_judge.py -q &&
+      for s in CEO_JUDGE_AUTO CEO_JUDGE_MIN_SAMPLES CEO_JUDGE_MIN_AGREEMENT CEO_JUDGE_PROTECTED_PATHS;
+      do grep -q "$s" docs/hosting.md || exit 1; done &&
+      python -c "import re,sys; t=open('README.md').read(); p=re.search(r'4\. \*\*The Critical Engineer owns judgment.*?(?=\n6\. |\n## )', t, re.S);
+      sys.exit(0 if p and p.group(0).lower().count('judge') >= 2 else 1)"

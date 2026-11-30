@@ -48,9 +48,14 @@ CEO SHALL decide a gate automatically only for allowed kinds, within configured 
 #### Scenario: Risky approval
 - **WHEN** the recommendation is to approve within the threshold, but the judge reports high risk or the commit changes a protected path
 - **THEN** the gate waits for the engineer
+- **AND** a protected path counts even when the diff sent to the judge was cut before it
+
+#### Scenario: No chat channel
+- **WHEN** no chat channel is configured
+- **THEN** no gate is decided automatically
 
 #### Scenario: Kind never automatic
-- **WHEN** a threshold is configured for `plan_approval`, `high_radius` or `stale_evidence`
+- **WHEN** a threshold is configured for any kind other than `unsanctioned_assumption` and `escalation`, such as `plan_approval`, `high_radius`, `stale_evidence` or an unknown kind
 - **THEN** CEO refuses to start with a clear error
 
 ### Requirement: The judge's key stays secret
@@ -70,3 +75,18 @@ The judge's cost SHALL count toward the monthly budget.
 #### Scenario: Judge cost
 - **WHEN** the judge answers with a cost
 - **THEN** it is recorded with the recommendation and included in the month's spend
+
+#### Scenario: No cost reported
+- **WHEN** the judge's answer reports token usage but no cost, or neither
+- **THEN** the cost is computed from the usage at the configured prices, or else from an upper bound on the tokens, and counted the same way
+
+### Requirement: Data leaves the box only where the engineer chose
+The judge SHALL send requests only to an endpoint the engineer configured, over HTTPS, and without CEO's own secrets.
+
+#### Scenario: No endpoint configured
+- **WHEN** `CEO_JUDGE_MODEL` is set but `CEO_JUDGE_API_URL` is empty, or isn't HTTPS (loopback excepted)
+- **THEN** CEO refuses to start
+
+#### Scenario: A secret in the material
+- **WHEN** the diff or check output contains the value of one of CEO's secret settings
+- **THEN** that value is replaced before the request is sent

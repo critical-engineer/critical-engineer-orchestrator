@@ -25,6 +25,8 @@ the engineer decides every gate, so it is limited, off by default and earned per
   only, the engineer can set thresholds (for example approve at 9 or above, deny at 3 or
   below). They take effect for a kind only after enough agreeing decisions by the engineer.
   `plan_approval`, `high_radius` and `stale_evidence` gates are never decided automatically.
+  Approvals are never automatic when the judge reports high risk or the commit changes a
+  protected path (by default CEO's code, deploy files, scripts and CI); denials stay automatic.
   Every automatic decision is recorded as the judge's, and announced in chat.
 - The README's principles 4 and 5 are updated to say what the judge may and may not do.
 
@@ -39,6 +41,7 @@ the engineer decides every gate, so it is limited, off by default and earned per
 
 - New module for the judge; the executor and the loop ask it when a gate opens.
 - A ledger migration: a `judge` decision route.
-- New settings in `/etc/ceo/env`: the judge's endpoint, model and key, and the automatic
-  decision thresholds. Without a model configured, nothing changes.
+- New settings in `/etc/ceo/env`: the judge's endpoint (no default: the engineer chooses where
+  the plan and diffs go), model, key and prices, and the automatic decision thresholds. Without
+  a model configured, nothing changes.
 - A paid model: its cost counts toward the monthly budget.
