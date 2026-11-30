@@ -16,6 +16,7 @@ When a gate that covers a commit opens (`high_radius`, or `unsanctioned_assumpti
 #### Scenario: Later review gate
 - **WHEN** a later review gate of the same plan opens
 - **THEN** CEO updates the same pull request instead of opening another
+- **AND** if another review gate's commit is already shown, the branch keeps showing it, and the new gate's message says its commit follows once that gate is decided
 
 #### Scenario: Publishing for review fails
 - **WHEN** the push or the pull request call fails while a gate opens
@@ -41,6 +42,11 @@ The branch on GitHub SHALL hold only approved work plus, at most, the exact comm
 - **WHEN** two review gates of a plan are open at once
 - **THEN** the branch shows the older gate's commit, unchanged
 - **AND** the newer gate's commit is shown once the older gate is decided
+
+#### Scenario: Gated commit built on older work
+- **WHEN** an open review gate's commit doesn't descend from the current integration tip
+- **THEN** the branch never shows it, and the pull request still shows all approved work
+- **AND** the description and the gate's message say the commit was built on older work and approving it runs the task again
 
 ### Requirement: Only a completed plan can be merged
 The plan's pull request SHALL stay a draft until the plan is completed.
