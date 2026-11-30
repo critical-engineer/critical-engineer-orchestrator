@@ -41,6 +41,26 @@ For anything beyond trying it out, install a commit you've reviewed rather than 
 4. **The skill**: point its `authorized_keys` line (docs/skill.md) at `/opt/ceo/.venv/bin/python`
    and `--env-file /etc/ceo/env`, in `~ceo/.ssh/authorized_keys`.
 
+## Result publishing
+
+When every task of a plan is completed, CEO can push the result as
+`ceo/<change>/integration` and open one pull request against `main` for the
+engineer to review and merge. It never pushes to `main` or any branch outside
+`ceo/`. These settings live in `/etc/ceo/env`:
+
+| Setting | Meaning |
+|---|---|
+| `CEO_PUBLISHER` | `none` (the default: keep results on the box) or `github`. An unknown value stops CEO at startup. |
+| `CEO_GITHUB_PUSH_TOKEN` | The bot's token, read only by CEO. Empty when publishing is off. |
+| `CEO_GITHUB_BOT` | The bot's GitHub login. It may never approve a gate, and must not be one of the engineer's GitHub logins (`CEO_ENGINEER_GITHUB`). |
+
+Use a GitHub fine-grained personal access token scoped to **this repository
+only**, with **contents and pull requests read/write** and nothing else. A
+token in CEO's environment requires isolated workers: if `CEO_WORKER_USER` is
+empty or names a user with CEO's own UID, CEO refuses to start, since a worker
+running as CEO could read the token. Without a token, `none` may run with
+workers as CEO (a local trial).
+
 ## Known gaps
 
 - Data that is world-readable (e.g. a media library under `/media` or `/mnt`) can be read by the
