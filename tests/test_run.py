@@ -1,5 +1,6 @@
 """End to end: a merged plan goes through approval, sync and its tasks in order."""
 
+import json
 import re
 import subprocess
 from dataclasses import dataclass, field
@@ -72,6 +73,22 @@ class Chat:
 
     def receive(self, cursor, *, wait=30):
         return self.inbox.pop(0) if self.inbox else InboundBatch([], cursor or "c0")
+
+
+class FakePublisher:
+    """A real publisher that only remembers its calls; the loop records the result."""
+
+    def __init__(self, url="https://github.com/critical-engineer/plans/pull/9"):
+        self.url = url
+        self.calls = []
+        self.error = None
+        self.token = ""
+
+    def publish(self, conn, plan_id):
+        self.calls.append(plan_id)
+        if self.error is not None:
+            raise self.error
+        return self.url
 
 
 def git(cwd, *args):
@@ -503,3 +520,103 @@ def test_recovery_waits_until_the_earlier_worker_is_gone(world):
     orch.executor.check_sandbox = real
     log = orch.cycle()
     assert "recovered interrupted task 1.2" in log and "greet: task 1.1 -> completed" in log
+
+
+# publishing a completed plan is its own step (task 3.1, D3)
+
+
+def plan_row(conn):
+    return conn.execute("SELECT * FROM plans WHERE change = 'greet'").fetchone()
+
+
+def event_details(conn, kind):
+    return [
+        json.loads(row[0]) if row[0] else {}
+        for row in conn.execute("SELECT detail FROM events WHERE kind = ? ORDER BY id", (kind,))
+    ]
+
+
+def run_to_completion(orch):
+    for _ in range(3):
+        orch.cycle()
+
+
+def test_a_completed_plan_is_published_after_its_announcement(world):
+    orch, conn = world["orch"], world["conn"]
+    run_to_completion(orch)
+    plan = plan_row(conn)
+    assert conn.execute("SELECT count(*) FROM events WHERE kind = 'plan.completed'").fetchone()[0] == 1
+
+    publisher = FakePublisher()
+    orch.publisher = publisher
+    log = orch.cycle()
+    assert publisher.calls == [plan["id"]]
+    assert any(line.startswith("greet: published ") for line in log)
+
+    done = event_details(conn, "publish.done")
+    assert len(done) == 1
+    assert done[0]["approved_sha"] == plan["approved_sha"]
+    assert done[0]["url"] == publisher.url
+
+    orch.cycle()
+    assert publisher.calls == [plan["id"]]
+    assert len(event_details(conn, "publish.done")) == 1
+
+
+def test_the_none_publisher_skips_once_and_a_later_publisher_still_publishes(world):
+    from ceo.publish import NonePublisher
+
+    orch, conn = world["orch"], world["conn"]
+    run_to_completion(orch)
+    plan = plan_row(conn)
+    orch.publisher = NonePublisher()
+
+    orch.cycle()
+    assert len(event_details(conn, "publish.skipped")) == 1
+    orch.cycle()
+    assert len(event_details(conn, "publish.skipped")) == 1  # not every cycle
+
+    publisher = FakePublisher()
+    orch.publisher = publisher
+    orch.cycle()
+    assert publisher.calls == [plan["id"]]
+    assert len(event_details(conn, "publish.done")) == 1
+
+
+def test_a_publish_failure_is_retried_and_asked_about_once(world):
+    from ceo.publish import PublishError
+
+    orch, conn, chat = world["orch"], world["conn"], world["chat"]
+    run_to_completion(orch)
+    token = "ghp_publish_secret_do_not_leak"
+    publisher = FakePublisher()
+    publisher.token = token
+    publisher.error = PublishError(f"push denied for {token}")
+    orch.publisher = publisher
+
+    log = orch.cycle()
+    assert any("publish failed" in line and "will retry" in line for line in log)
+    assert publisher.calls == [plan_row(conn)["id"]]
+    assert not orch.failed
+    assert statuses(conn) == {"1.1": "completed", "1.2": "completed"}
+    assert conn.execute("SELECT count(*) FROM events WHERE kind = 'plan.completed'").fetchone()[0] == 1
+
+    failed = event_details(conn, "publish.failed")
+    assert len(failed) == 1
+    assert token not in json.dumps(failed)
+    blocked = [m for m in chat.sent if "[CEO] blocked" in m]
+    assert len(blocked) == 1 and "push denied" in blocked[0] and token not in blocked[0]
+
+    orch.cycle()  # retried, but the same error isn't asked about again
+    assert len(publisher.calls) == 2
+    assert len(event_details(conn, "publish.failed")) == 2
+    assert len([m for m in chat.sent if "[CEO] blocked" in m]) == 1
+
+    publisher.error = PublishError("a different failure")
+    orch.cycle()
+    assert len([m for m in chat.sent if "[CEO] blocked" in m]) == 2
+
+    publisher.error = None
+    orch.cycle()
+    assert len(event_details(conn, "publish.done")) == 1
+    assert len(publisher.calls) == 4
