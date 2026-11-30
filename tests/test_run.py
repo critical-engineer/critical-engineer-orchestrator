@@ -1,5 +1,6 @@
 """End to end: a merged plan goes through approval, sync and its tasks in order."""
 
+import json
 import re
 import subprocess
 from dataclasses import dataclass, field
@@ -503,3 +504,151 @@ def test_recovery_waits_until_the_earlier_worker_is_gone(world):
     orch.executor.check_sandbox = real
     log = orch.cycle()
     assert "recovered interrupted task 1.2" in log and "greet: task 1.1 -> completed" in log
+
+
+# publishing completed results (D3, C6)
+
+
+PUBLISH_URL = "https://github.com/critical-engineer/plans/pull/9"
+PUBLISH_TOKEN = "ghp_publish_secret_do_not_leak"
+
+
+class FakePublisher:
+    def __init__(self, url=None, error=None, token=""):
+        self.url, self.error, self.token = url, error, token
+        self.calls = []
+
+    def publish(self, conn, plan_id):
+        self.calls.append(plan_id)
+        if self.error is not None:
+            raise self.error
+        return self.url
+
+
+def publish_details(conn, kind):
+    return [
+        json.loads(row[0])
+        for row in conn.execute("SELECT detail FROM events WHERE kind = ? ORDER BY id", (kind,))
+    ]
+
+
+def approved_sha(conn):
+    return conn.execute("SELECT approved_sha FROM plans WHERE change = 'greet'").fetchone()[0]
+
+
+def test_none_publisher_records_skipped_and_a_later_publisher_publishes(world):
+    from ceo.publish import NonePublisher
+
+    orch, conn = world["orch"], world["conn"]
+    orch.publisher = NonePublisher()
+    orch.cycle()
+    orch.cycle()
+    orch.cycle()                                   # both tasks are completed
+    skipped = publish_details(conn, "publish.skipped")
+    assert len(skipped) == 1
+    assert skipped[0]["approved_sha"] == approved_sha(conn)
+    orch.cycle()
+    assert len(publish_details(conn, "publish.skipped")) == 1   # recorded once
+
+    later = FakePublisher(PUBLISH_URL)
+    orch.publisher = later
+    log = orch.cycle()
+    assert any("published" in line for line in log)
+    plan_id = conn.execute("SELECT id FROM plans WHERE change = 'greet'").fetchone()[0]
+    assert later.calls == [plan_id]
+    done = publish_details(conn, "publish.done")
+    assert done[-1]["approved_sha"] == approved_sha(conn)
+    assert done[-1]["url"] == PUBLISH_URL
+    orch.cycle()
+    assert later.calls == [plan_id]                # once per approved commit
+
+
+def test_publishing_is_not_skipped_because_completion_was_announced(world):
+    orch, conn = world["orch"], world["conn"]
+    orch.cycle()
+    orch.cycle()
+    assert "greet: all 2 tasks completed" in orch.cycle()
+    assert conn.execute("SELECT count(*) FROM events WHERE kind = 'plan.completed'").fetchone()[0] == 1
+    assert publish_details(conn, "publish.done") == []
+
+    orch.publisher = FakePublisher(PUBLISH_URL)
+    assert any("published" in line for line in orch.cycle())
+    assert publish_details(conn, "publish.done")
+
+
+def test_a_publish_failure_is_recorded_without_the_token_and_retried(world):
+    orch, conn = world["orch"], world["conn"]
+    failing = FakePublisher(error=RuntimeError(f"boom {PUBLISH_TOKEN}"), token=PUBLISH_TOKEN)
+    orch.publisher = failing
+    orch.cycle()
+    orch.cycle()
+    log = orch.cycle()
+    assert any("publish failed" in line for line in log)
+    assert not orch.failed                         # publishing never fails the plan
+    assert conn.execute("SELECT count(*) FROM events WHERE kind = 'plan.completed'").fetchone()[0] == 1
+    failed = publish_details(conn, "publish.failed")
+    assert failed and PUBLISH_TOKEN not in json.dumps(failed)
+    assert failed[-1]["approved_sha"] == approved_sha(conn)
+
+    good = FakePublisher(PUBLISH_URL)
+    orch.publisher = good
+    assert any("published" in line for line in orch.cycle())
+    assert publish_details(conn, "publish.done")
+    assert not orch.failed
+
+
+def test_a_re_approved_plan_is_published_again_for_the_new_approved_commit(world):
+    orch, conn, work = world["orch"], world["conn"], world["work"]
+    publisher = FakePublisher(PUBLISH_URL)
+    orch.publisher = publisher
+    orch.cycle()
+    orch.cycle()
+    orch.cycle()                                   # published at the first approval
+    first = approved_sha(conn)
+    assert [d["approved_sha"] for d in publish_details(conn, "publish.done")] == [first]
+
+    git(work, "checkout", "-q", "-b", "tweak", "main")
+    (work / "openspec" / "changes" / "greet" / "proposal.md").write_text("# tweak\n")
+    git(work, "add", "-A")
+    git(work, "commit", "-q", "-m", "tweak plan")
+    git(work, "checkout", "-q", "main")
+    git(work, "merge", "-q", "--no-ff", "-m", "Merge tweak", "tweak")
+    git(work, "push", "-q", "origin", "main")
+    merge = git(work, "rev-parse", "HEAD")
+    world["api"].routes[("GET", f"/repos/{REPO}/commits/")] = (200, [
+        {"number": 3, "merged_at": "t", "merge_commit_sha": merge, "base": {"ref": "main"}}])
+    world["api"].routes[("GET", f"/repos/{REPO}/pulls/3")] = (200, {"merged_by": {"login": "driessamyn"}})
+
+    orch.cycle()                                   # re-approved: tasks run again
+    orch.cycle()
+    orch.cycle()                                   # published at the new approval
+    done = publish_details(conn, "publish.done")
+    assert [d["approved_sha"] for d in done] == [first, merge]
+    assert len(publisher.calls) == 2
+
+
+def test_a_real_publisher_records_done_once_through_the_loop(world):
+    from ceo.publish import GitHubPublisher
+
+    orch, conn, api = world["orch"], world["conn"], world["api"]
+    api.routes[("GET", f"/repos/{REPO}/pulls")] = (200, [])
+    api.routes[("POST", f"/repos/{REPO}/pulls")] = (
+        201,
+        {"number": 9, "html_url": PUBLISH_URL,
+         "head": {"ref": "ceo/greet/integration"}, "base": {"ref": "main"}},
+    )
+    orch.publisher = GitHubPublisher(
+        repo=REPO, path=world["ceo"], token=PUBLISH_TOKEN, api=api.url, timeout=5,
+    )
+    orch.cycle()
+    orch.cycle()
+    assert any("published" in line for line in orch.cycle())
+    done = publish_details(conn, "publish.done")
+    assert len(done) == 1
+    assert done[0]["approved_sha"] == approved_sha(conn)
+    assert done[0]["url"] == PUBLISH_URL
+    assert not publish_details(conn, "publish.failed")
+    requests = [r for r in api.requests if r[0] == "POST" and "/pulls" in r[1]]
+    assert len(requests) == 1
+    orch.cycle()
+    assert len([r for r in api.requests if r[0] == "POST" and "/pulls" in r[1]]) == 1

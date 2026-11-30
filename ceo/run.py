@@ -46,6 +46,7 @@ from ceo.execute import Executor, TaskSpec
 from ceo.gates import Engineer
 from ceo.ledger import ledger_path, open_ledger, record_event
 from ceo.notify import Channel, ChannelError, channel_from_env, notify
+from ceo.publish import NonePublisher, Publisher, publisher_from_env
 from ceo.questions import ask_gate, delivered, poll_once, resend
 from ceo.sync import SyncError, sync_change
 from ceo.tasks import load_tasks
@@ -64,6 +65,7 @@ class Orchestrator:
     executor: Executor
     budget_usd: float
     channel: Channel | None = None
+    publisher: Publisher | None = None
     log: list[str] = field(default_factory=list)
     failed: bool = False  # did anything in the last cycle fail?
 
@@ -168,6 +170,7 @@ class Orchestrator:
             # Completion costs nothing, so it's handled even at the budget cap:
             # the last task can be the one that reaches it.
             self._maybe_completed(plan, specs)
+            self._publish_completed(plan)
             return
         if not budget.allowed:
             self.log.append(f"{change}: budget reached (${budget.spent_usd:.2f} of ${budget.cap_usd:.2f})")
@@ -205,15 +208,21 @@ class Orchestrator:
                 return task_id
         return None
 
-    def _maybe_completed(self, plan: sqlite3.Row, specs: dict[str, TaskSpec]) -> None:
+    def _all_completed(self, plan_id: int) -> bool:
         statuses = [
             r[0] for r in self.conn.execute(
-                "SELECT status FROM tasks WHERE plan_id = ? AND tombstoned = 0", (plan["id"],)
+                "SELECT status FROM tasks WHERE plan_id = ? AND tombstoned = 0", (plan_id,)
             )
         ]
-        if not statuses or any(s != "completed" for s in statuses):
+        return bool(statuses) and all(s == "completed" for s in statuses)
+
+    def _maybe_completed(self, plan: sqlite3.Row, specs: dict[str, TaskSpec]) -> None:
+        if not self._all_completed(plan["id"]):
             self.log.append(f"{plan['change']}: nothing ready")
             return
+        statuses = self.conn.execute(
+            "SELECT status FROM tasks WHERE plan_id = ? AND tombstoned = 0", (plan["id"],)
+        ).fetchall()
         done = self.conn.execute(
             "SELECT 1 FROM events WHERE kind = 'plan.completed' AND plan_id = ?"
             " AND json_extract(detail, '$.sha') = ?",
@@ -234,6 +243,58 @@ class Orchestrator:
                 return
         record_event(self.conn, "plan.completed", plan_id=plan["id"], detail={"sha": plan["approved_sha"]})
         self.log.append(f"{plan['change']}: all {len(statuses)} tasks completed")
+
+    def _publish_completed(self, plan: sqlite3.Row) -> None:
+        """Publish a finished plan once per approved commit (D3, C6).
+
+        This is its own step, checked by ``publish.done`` rather than the
+        completion announcement, so a failed publish is retried every cycle.
+        A publish failure is recorded and logged but never fails the plan.
+        """
+        if self.publisher is None or not self._all_completed(plan["id"]):
+            return
+        plan_id, approved = plan["id"], plan["approved_sha"]
+        if self._published(plan_id, "publish.done", approved):
+            return
+        # The none publisher records a skip; don't record it again every cycle.
+        if isinstance(self.publisher, NonePublisher) and self._published(
+            plan_id, "publish.skipped", approved
+        ):
+            return
+        before = self.conn.execute("SELECT coalesce(max(id), 0) FROM events").fetchone()[0]
+        token = getattr(self.publisher, "token", "") or ""
+        try:
+            url = self.publisher.publish(self.conn, plan_id)
+        except Exception as exc:  # a publish failure must not fail the plan
+            error = _without_token(str(exc), token)[:2000]
+            if not self._event_since(plan_id, "publish.failed", before):
+                record_event(self.conn, "publish.failed", plan_id=plan_id,
+                             detail={"approved_sha": approved, "error": error})
+            self.log.append(f"{plan['change']}: publish failed: {error}")
+            return
+        if url is None:
+            if not self._event_since(plan_id, "publish.skipped", before):
+                record_event(self.conn, "publish.skipped", plan_id=plan_id,
+                             detail={"approved_sha": approved})
+            self.log.append(f"{plan['change']}: publishing skipped (no publisher)")
+            return
+        if not self._event_since(plan_id, "publish.done", before):
+            record_event(self.conn, "publish.done", plan_id=plan_id,
+                         detail={"approved_sha": approved, "url": url})
+        self.log.append(f"{plan['change']}: published {url}")
+
+    def _published(self, plan_id: int, kind: str, approved: str | None) -> bool:
+        return self.conn.execute(
+            "SELECT 1 FROM events WHERE plan_id = ? AND kind = ?"
+            " AND json_extract(detail, '$.approved_sha') = ? LIMIT 1",
+            (plan_id, kind, approved),
+        ).fetchone() is not None
+
+    def _event_since(self, plan_id: int, kind: str, after: int) -> bool:
+        return self.conn.execute(
+            "SELECT 1 FROM events WHERE plan_id = ? AND kind = ? AND id > ? LIMIT 1",
+            (plan_id, kind, after),
+        ).fetchone() is not None
 
     def _redeliver_questions(self, plan: sqlite3.Row) -> None:
         """Re-send the question for any open gate whose question never arrived.
@@ -296,12 +357,17 @@ class Orchestrator:
         notify(self.conn, self.channel, "blocked", text)
 
 
+def _without_token(text: str, token: str) -> str:
+    return text.replace(token, "[redacted]") if token else text
+
+
 def from_env(env: dict[str, str] | None = None) -> Orchestrator:
     env = dict(os.environ if env is None else env)
     # CEO_PLANS may be empty: CEO then only reads chat until a plan is configured.
     missing = [k for k in ("CEO_PLAN_REPO", "CEO_PLAN_REPO_DIR", "CEO_WORK_ROOT") if not env.get(k)]
     if missing:
         raise SystemExit(f"not set: {', '.join(missing)}")
+    publisher = publisher_from_env(env)
     conn = open_ledger(ledger_path(env))
     try:
         channel = channel_from_env(env)
@@ -328,6 +394,7 @@ def from_env(env: dict[str, str] | None = None) -> Orchestrator:
         executor=executor,
         budget_usd=cap_from_env(env),
         channel=channel,
+        publisher=publisher,
     )
 
 
