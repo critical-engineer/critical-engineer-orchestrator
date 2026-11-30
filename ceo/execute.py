@@ -170,7 +170,8 @@ class Executor:
         if result.assumptions:
             return self._gate(
                 plan, task, "unsanctioned_assumption",
-                {"task": task.id, "commit": sha, "assumptions": result.assumptions, "check_exit": check_exit},
+                {"task": task.id, "commit": sha, "assumptions": result.assumptions, "check_exit": check_exit,
+                 "check_output_tail": output[-1000:]},
                 "The worker made assumptions the plan didn't sanction:\n"
                 + "\n".join(f"- {a}" for a in result.assumptions)
                 + "\nApprove to accept them, or deny with what it should do instead.",
@@ -223,6 +224,10 @@ class Executor:
         set_branch(self.repo, branch, approved)
         return bool(completed)
 
+    def _builds_on_integration(self, plan: sqlite3.Row, sha: str) -> bool:
+        tip = branch_tip(self.repo, integration_branch(plan["change"]))
+        return tip is None or is_ancestor(self.repo, tip, sha)
+
     def _integrate(self, plan: sqlite3.Row, task: TaskSpec, sha: str) -> bool:
         """Add a finished task's commit to the integration branch (fast-forward only)."""
         if fast_forward(self.repo, integration_branch(plan["change"]), sha):
@@ -251,6 +256,13 @@ class Executor:
             )
 
     def _passed(self, plan: sqlite3.Row, task: TaskSpec, sha: str, output: str) -> str:
+        if not self._builds_on_integration(plan, sha):
+            # Other work landed while this result waited (at an assumptions
+            # gate): it can't be integrated, so don't ask for a sign-off.
+            record_event(self.conn, "task.integration_stale", plan_id=plan["id"], task_id=task.id,
+                         detail={"commit": sha})
+            self._set_status(plan["id"], task.id, "pending")
+            return "retry"
         if task.blast_radius == "high":
             return self._gate(
                 plan, task, "high_radius",
@@ -445,7 +457,7 @@ class Executor:
                 self._set_status(plan["id"], task.id, "pending")
                 return "retry"
             if payload.get("check_exit") == 0:
-                return self._passed(plan, task, payload["commit"], "")
+                return self._passed(plan, task, payload["commit"], payload.get("check_output_tail", ""))
             return self._failed(plan, task, f"check failed (exit {payload.get('check_exit')})")
         if gate["kind"] == "escalation":
             if approved:

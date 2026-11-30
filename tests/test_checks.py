@@ -303,6 +303,35 @@ def test_a_result_built_on_older_work_is_redone_not_merged(setup):
     assert "task.integration_stale" in kinds
 
 
+
+def test_a_result_that_went_stale_at_an_assumptions_gate_is_redone_without_a_sign_off(setup):
+    # 1.1 waits at an assumptions gate while 1.2 completes. Approving the
+    # assumptions must not ask for a high-radius sign-off on a commit that
+    # can no longer be integrated: it's redone on top instead.
+    add_task(setup, "1.2")
+    high = TaskSpec("1.1", "Write hello", "grep -q hello hello.txt", "high")
+    ex = executor(setup, FakeWorker(files={"hello.txt": "hello\n"}, text="ASSUMPTIONS:\n- x"))
+    assert ex.run_task(plan(setup), high) == "gate:unsanctioned_assumption"
+    ex.worker = FakeWorker(files={"bye.txt": "bye\n"})
+    assert ex.run_task(plan(setup), TaskSpec("1.2", "Add bye", "grep -q bye bye.txt", "low")) == "completed"
+    decide_gate(setup["conn"], gates(setup)[0]["id"], "approved", route="chat", identity=ME, engineer=ENGINEER)
+    assert ex.resolve_gates(plan(setup), {"1.1": high}) == ["1.1:unsanctioned_assumption:approved:retry"]
+    assert [g["kind"] for g in gates(setup)] == ["unsanctioned_assumption"]
+    assert task_row(setup)["status"] == "pending"
+    kinds = [r[0] for r in setup["conn"].execute("SELECT kind FROM events")]
+    assert "task.integration_stale" in kinds
+
+
+def test_the_sign_off_after_an_assumptions_gate_keeps_the_check_output(setup):
+    high = TaskSpec("1.1", "Write hello", "grep -q hello hello.txt && echo checked-ok", "high")
+    ex = executor(setup, FakeWorker(files={"hello.txt": "hello\n"}, text="ASSUMPTIONS:\n- x"))
+    assert ex.run_task(plan(setup), high) == "gate:unsanctioned_assumption"
+    decide_gate(setup["conn"], gates(setup)[0]["id"], "approved", route="chat", identity=ME, engineer=ENGINEER)
+    assert ex.resolve_gates(plan(setup), {"1.1": high}) == ["1.1:unsanctioned_assumption:approved:gate:high_radius"]
+    sign_off = json.loads(gates(setup)[1]["payload"])
+    assert "checked-ok" in sign_off["check_output_tail"]
+
+
 def reapprove(setup, text="- [ ] 1.1 Write hello v2\n"):
     """A plan change committed on main and approved, not built on the old integration tip."""
     (setup["repo"] / "openspec" / "changes" / "demo" / "tasks.md").write_text(text)
