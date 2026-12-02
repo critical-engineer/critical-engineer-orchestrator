@@ -1,7 +1,15 @@
 # yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
-# CodeRabbit is the second review: another reviewer runs on every push, and
-# CodeRabbit reviews only when asked, with "@coderabbitai review" or
-# "@coderabbitai full review" on the pull request.
+# cubic is the main reviewer and runs on every push. CodeRabbit is the second
+# review: it runs only when asked, with "@coderabbitai review" or
+# "@coderabbitai full review" on the pull request, and never edits the PR
+# description.
 reviews:
+  # Its summary goes in the walkthrough comment, not the description.
+  high_level_summary: false
+  high_level_summary_in_walkthrough: true
   auto_review:
     enabled: false
+    auto_incremental_review: false
+chat:
+  # Replies only when mentioned.
+  auto_reply: false
