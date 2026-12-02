@@ -103,8 +103,12 @@ def test_setup_keeps_ceo_stopped_until_the_sandbox_checks_pass():
     # Stopped before the firewall restarts: ceo.service requires the firewall,
     # so a firewall restart would otherwise restart a running CEO.
     assert script.index("if ! stop_ceo; then") < script.index("systemctl restart ceo-firewall.service")
-    # ... and before its code is replaced.
-    assert script.index("if ! stop_ceo; then") < script.index('say "CEO code in /opt/ceo')
+    # ... and before its code is replaced: every command that touches /opt/ceo
+    # comes after the stop.
+    guard_line = script[:script.index("if ! stop_ceo; then")].count("\n")
+    touches = [i for i, line in enumerate(script.splitlines())
+               if "/opt/ceo" in line and not line.lstrip().startswith(("#", "say "))]
+    assert touches and min(touches) > guard_line
     assert script.count("systemctl enable ceo.service") == 1
     # A stop that didn't take aborts before any check can kill a live task.
     guard = script.index("if ! stop_ceo; then")
