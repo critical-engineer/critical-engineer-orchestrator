@@ -12,6 +12,8 @@ One cycle:
    e. One ready task runs (pending, every dependency completed). Execution
       is sequential on purpose.
    f. When every task is completed, the engineer hears so once.
+   g. A completed plan is published once per approved commit, as its own step
+      (D3); a failed publish is retried next cycle.
 
 Nothing in a cycle needs an LLM except the worker itself (key design principle).
 
@@ -23,6 +25,7 @@ Configuration (environment, usually from the settings file):
   CEO_INTERVAL        seconds between cycles in `loop` mode (default 60)
   CEO_MAX_ATTEMPTS    attempts before an escalation gate (default 2)
   CEO_ESCALATION_MODEL  stronger model an approved escalation uses (optional)
+  CEO_PUBLISHER       "none" (default) or "github"; see ceo.publish
   plus the channel, engineer, budget, worker and GitHub settings of each module.
 
   python -m ceo.run once   one cycle
@@ -46,6 +49,7 @@ from ceo.execute import Executor, TaskSpec
 from ceo.gates import Engineer
 from ceo.ledger import ledger_path, open_ledger, record_event
 from ceo.notify import Channel, ChannelError, channel_from_env, notify
+from ceo.publish import NonePublisher, Publisher, publisher_from_env
 from ceo.questions import ask_gate, delivered, poll_once, resend
 from ceo.sync import SyncError, sync_change
 from ceo.tasks import load_tasks
@@ -64,6 +68,7 @@ class Orchestrator:
     executor: Executor
     budget_usd: float
     channel: Channel | None = None
+    publisher: Publisher | None = None
     log: list[str] = field(default_factory=list)
     failed: bool = False  # did anything in the last cycle fail?
 
@@ -168,6 +173,9 @@ class Orchestrator:
             # Completion costs nothing, so it's handled even at the budget cap:
             # the last task can be the one that reaches it.
             self._maybe_completed(plan, specs)
+            # Publishing is its own step, checked by its own record: a failed
+            # publish is retried even when the completion was already announced.
+            self._maybe_publish(plan)
             return
         if not budget.allowed:
             self.log.append(f"{change}: budget reached (${budget.spent_usd:.2f} of ${budget.cap_usd:.2f})")
@@ -205,13 +213,20 @@ class Orchestrator:
                 return task_id
         return None
 
-    def _maybe_completed(self, plan: sqlite3.Row, specs: dict[str, TaskSpec]) -> None:
+    def _completed_statuses(self, plan_id: int) -> list[str] | None:
+        """The task statuses when every non-removed task is completed, else None."""
         statuses = [
             r[0] for r in self.conn.execute(
-                "SELECT status FROM tasks WHERE plan_id = ? AND tombstoned = 0", (plan["id"],)
+                "SELECT status FROM tasks WHERE plan_id = ? AND tombstoned = 0", (plan_id,)
             )
         ]
         if not statuses or any(s != "completed" for s in statuses):
+            return None
+        return statuses
+
+    def _maybe_completed(self, plan: sqlite3.Row, specs: dict[str, TaskSpec]) -> None:
+        statuses = self._completed_statuses(plan["id"])
+        if statuses is None:
             self.log.append(f"{plan['change']}: nothing ready")
             return
         done = self.conn.execute(
@@ -234,6 +249,108 @@ class Orchestrator:
                 return
         record_event(self.conn, "plan.completed", plan_id=plan["id"], detail={"sha": plan["approved_sha"]})
         self.log.append(f"{plan['change']}: all {len(statuses)} tasks completed")
+
+    def _maybe_publish(self, plan: sqlite3.Row) -> None:
+        """Publish a completed plan once per approved commit (D3)."""
+        if self.publisher is None or self._completed_statuses(plan["id"]) is None:
+            return
+        approved = plan["approved_sha"]
+        if self._publish_event(plan["id"], "publish.done", approved):
+            return
+        if isinstance(self.publisher, NonePublisher):
+            if self._publish_event(plan["id"], "publish.skipped", approved):
+                return
+            before = self._last_event_id()
+            try:
+                self.publisher.publish(self.conn, plan["id"])
+            except Exception as exc:  # the none publisher has nothing to fail, but keep the loop alive
+                self._publish_failed(plan, approved, exc, before)
+                return
+            self._record_skipped(plan, approved)
+            self.log.append(f"{plan['change']}: publishing skipped (no publisher configured)")
+            return
+        before = self._last_event_id()
+        try:
+            url = self.publisher.publish(self.conn, plan["id"])
+        except Exception as exc:
+            self._publish_failed(plan, approved, exc, before)
+            return
+        if self._publish_event(plan["id"], "publish.done", approved):
+            self.log.append(f"{plan['change']}: published {url}")
+            return
+        if url is None:  # D1: a publisher that returns nothing kept the result on the box
+            self._record_skipped(plan, approved)
+            self.log.append(f"{plan['change']}: publishing skipped (no publisher configured)")
+            return
+        record_event(
+            self.conn,
+            "publish.done",
+            plan_id=plan["id"],
+            detail={"approved_sha": approved, "url": url},
+        )
+        self.log.append(f"{plan['change']}: published {url}")
+
+    def _record_skipped(self, plan: sqlite3.Row, approved: str) -> None:
+        if not self._publish_event(plan["id"], "publish.skipped", approved):
+            record_event(
+                self.conn,
+                "publish.skipped",
+                plan_id=plan["id"],
+                detail={"approved_sha": approved},
+            )
+
+    def _publish_event(self, plan_id: int, kind: str, approved: str) -> bool:
+        return self.conn.execute(
+            "SELECT 1 FROM events WHERE plan_id = ? AND kind = ?"
+            " AND json_extract(detail, '$.approved_sha') = ?",
+            (plan_id, kind, approved),
+        ).fetchone() is not None
+
+    def _last_event_id(self) -> int:
+        return self.conn.execute("SELECT coalesce(max(id), 0) FROM events").fetchone()[0]
+
+    def _publish_failed(
+        self, plan: sqlite3.Row, approved: str, exc: BaseException, before: int
+    ) -> None:
+        error = self._without_token(str(exc))
+        recorded = self.conn.execute(
+            "SELECT 1 FROM events WHERE plan_id = ? AND kind = 'publish.failed' AND id > ?",
+            (plan["id"], before),
+        ).fetchone()
+        if not recorded:  # the publisher records its own failures; a custom one may not
+            record_event(
+                self.conn,
+                "publish.failed",
+                plan_id=plan["id"],
+                detail={"approved_sha": approved, "error": error},
+            )
+        self._notify_publish_failed(plan, approved, error)
+        self.log.append(f"{plan['change']}: publish failed ({error}); will retry")
+
+    def _notify_publish_failed(self, plan: sqlite3.Row, approved: str, error: str) -> None:
+        """Ask the engineer once per approved commit and distinct error."""
+        if self.channel is None:
+            return
+        summary = (
+            f"Publishing {plan['change']} at {approved} failed: {error}. "
+            "The plan is still complete; CEO will retry."
+        )
+        already = self.conn.execute(
+            "SELECT 1 FROM events WHERE plan_id = ? AND kind = 'notify.blocked'"
+            " AND json_extract(detail, '$.summary') = ?",
+            (plan["id"], summary),
+        ).fetchone()
+        if already:
+            return
+        try:
+            notify(self.conn, self.channel, "blocked", summary,
+                   plan_id=plan["id"], plan=plan["change"])
+        except ChannelError:
+            pass  # recorded as notify.failed; tried again next cycle
+
+    def _without_token(self, text: str) -> str:
+        token = getattr(self.publisher, "token", "")
+        return text.replace(token, "[redacted]") if token else text
 
     def _redeliver_questions(self, plan: sqlite3.Row) -> None:
         """Re-send the question for any open gate whose question never arrived.
@@ -309,6 +426,7 @@ def from_env(env: dict[str, str] | None = None) -> Orchestrator:
         print(f"warning: no chat channel ({exc}); gates are only visible through the skill", file=sys.stderr)
         channel = None
     worker = worker_from_env(env)
+    publisher = publisher_from_env(env)
     executor = Executor(
         conn=conn,
         repo=Path(env["CEO_PLAN_REPO_DIR"]),
@@ -328,6 +446,7 @@ def from_env(env: dict[str, str] | None = None) -> Orchestrator:
         executor=executor,
         budget_usd=cap_from_env(env),
         channel=channel,
+        publisher=publisher,
     )
 
 

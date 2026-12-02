@@ -104,6 +104,12 @@ if [ ! -f /etc/ceo/env ]; then
     echo "CEO_WORKER_USER=ceo-worker"
     echo "CEO_OPENCODE_BIN=/var/lib/ceo-worker/.opencode/bin/opencode"
     echo "CEO_ENGINEER_GITHUB=$ENGINEER_GITHUB"
+    echo "# Result publishing: none (keep results on the box) or github."
+    echo "CEO_PUBLISHER=none"
+    echo "# The bot's GitHub token (this repository only; contents and pull requests read/write)."
+    echo "CEO_GITHUB_PUSH_TOKEN="
+    echo "# The bot's GitHub login; it may never be one of the engineer's logins."
+    echo "CEO_GITHUB_BOT="
     echo "CEO_BUDGET_USD=20"
     echo "CEO_INTERVAL=60"
     if [ -n "$SEED_ENV" ]; then

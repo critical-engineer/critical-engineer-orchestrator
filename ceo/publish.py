@@ -1,0 +1,481 @@
+"""Publish a completed plan's results for review (T16).
+
+A completed plan is pushed as ``ceo/<change>/integration`` and opened (or
+updated) as one pull request, with the plan's evidence taken only from the
+ledger. The GitHub token is handed to git through a ``GIT_ASKPASS`` helper and
+the environment of that one git process (C2, D4); GitHub API calls go through
+``ceo.notify.open_url`` (C5).
+
+Configuration (environment):
+  CEO_PUBLISHER          "none" (default) or "github"
+  CEO_GITHUB_PUSH_TOKEN  the bot token; never printed
+  CEO_WORKER_USER        the isolated worker user (C8)
+  CEO_PLAN_REPO          "owner/name" of the plan repository
+  CEO_PLAN_REPO_DIR      CEO's own clone of that repository
+"""
+
+import json
+import os
+import pwd
+import re
+import subprocess
+import sys
+import tempfile
+import urllib.error
+from contextlib import contextmanager
+from pathlib import Path
+
+from ceo.ledger import record_event
+from ceo.notify import ChannelError, check_transport, open_url
+from ceo.workspace import _GIT_SAFE
+
+_REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+_ASKPASS = """#!{python}
+import os
+import sys
+
+prompt = sys.argv[1] if len(sys.argv) > 1 else ""
+if "username" in prompt.lower():
+    print("x-access-token")
+elif "password" in prompt.lower():
+    print(os.environ.get("CEO_GIT_PUSH_TOKEN", ""))
+else:
+    sys.exit(1)
+"""
+
+
+class PublishError(Exception):
+    pass
+
+
+class Publisher:
+    """The one operation the loop needs: publish a completed plan."""
+
+    def publish(self, conn, plan_id: int) -> str | None:
+        raise NotImplementedError
+
+
+class NonePublisher(Publisher):
+    """Keep results on the box, but record that publishing was skipped (D3)."""
+
+    def publish(self, conn, plan_id: int) -> None:
+        plan = _plan(conn, plan_id)
+        record_event(
+            conn,
+            "publish.skipped",
+            plan_id=plan_id,
+            detail={
+                "approved_sha": plan["approved_sha"],
+                "repo": plan["repo"],
+                "change": plan["change"],
+            },
+        )
+        return None
+
+
+class GitHubPublisher(Publisher):
+    def __init__(
+        self,
+        *,
+        repo: str,
+        path: str | Path,
+        token: str,
+        api: str = "https://api.github.com",
+        timeout: float = 30,
+        base: str = "main",
+    ):
+        if not _REPO.fullmatch(repo):
+            raise PublishError(f"not a GitHub repo name: {repo!r}")
+        self.repo = repo
+        self.path = Path(path)
+        self.token = token
+        self.api = api
+        self.timeout = timeout
+        self.base = base
+
+    def publish(self, conn, plan_id: int) -> str | None:
+        plan = _plan(conn, plan_id)
+        if not plan["approved_sha"]:
+            raise PublishError(f"plan {plan_id} is not approved")
+        approved = plan["approved_sha"]
+        branch = f"ceo/{plan['change']}/integration"
+
+        done = _done_url(conn, plan_id, approved)
+        if done is not None:
+            return done
+
+        try:
+            commit = _local_tip(self.path, branch)
+            push_branch(conn, plan_id, self.path, branch, commit, self.token)
+            url = self._open_or_update(conn, plan_id, branch)
+        except PublishError as exc:
+            record_event(
+                conn,
+                "publish.failed",
+                plan_id=plan_id,
+                detail={
+                    "approved_sha": approved,
+                    "branch": branch,
+                    "error": _without_token(str(exc), self.token),
+                },
+            )
+            raise
+
+        record_event(
+            conn,
+            "publish.done",
+            plan_id=plan_id,
+            detail={
+                "approved_sha": approved,
+                "branch": branch,
+                "url": url,
+                "repo": self.repo,
+            },
+        )
+        return url
+
+    def _request(self, method: str, path: str, body: dict | None = None):
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "critical-engineer-orchestrator",
+        }
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        url = self.api.rstrip("/") + path
+        check_transport(url, "GitHub API")
+        request = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            raw = open_url(request, self.timeout)
+        except urllib.error.HTTPError as exc:
+            raise PublishError(f"GitHub {method} {path}: HTTP {exc.code}") from None
+        except ChannelError as exc:
+            raise PublishError(f"GitHub {method} {path}: {exc}") from None
+        try:
+            return json.loads(raw) if raw else None
+        except ValueError as exc:
+            raise PublishError(f"GitHub {method} {path}: response is not JSON") from exc
+
+    def _find_pull(self, branch: str) -> dict | None:
+        owner = self.repo.split("/", 1)[0]
+        path = (
+            f"/repos/{self.repo}/pulls?head={owner}:{branch}"
+            "&state=open"
+        )
+        pulls = self._request("GET", path)
+        if not isinstance(pulls, list):
+            raise PublishError("GitHub: unexpected response listing pull requests")
+        for pull in pulls:
+            if not isinstance(pull, dict):
+                continue
+            head = pull.get("head")
+            base = pull.get("base")
+            head_ref = head.get("ref") if isinstance(head, dict) else None
+            base_ref = base.get("ref") if isinstance(base, dict) else None
+            if head_ref == branch and base_ref == self.base:
+                return pull
+        return None
+
+    def _open_or_update(self, conn, plan_id: int, branch: str) -> str:
+        description = _description(conn, plan_id, branch)
+        existing = self._find_pull(branch)
+        if existing is not None:
+            number = existing.get("number")
+            if not isinstance(number, int):
+                raise PublishError("GitHub: existing pull request has no number")
+            updated = self._request(
+                "PATCH",
+                f"/repos/{self.repo}/pulls/{number}",
+                {"body": description},
+            )
+            url = updated.get("html_url") if isinstance(updated, dict) else None
+            return url or existing.get("html_url") or ""
+
+        plan = _plan(conn, plan_id)
+        created = self._request(
+            "POST",
+            f"/repos/{self.repo}/pulls",
+            {
+                "title": f"CEO result: {plan['change']}",
+                "head": branch,
+                "base": self.base,
+                "body": description,
+            },
+        )
+        url = created.get("html_url") if isinstance(created, dict) else None
+        if not isinstance(url, str) or not url:
+            raise PublishError("GitHub: pull request response has no html_url")
+        return url
+
+
+def publisher_from_env(env: dict[str, str] | None = None) -> Publisher:
+    env = os.environ if env is None else env
+    kind = env.get("CEO_PUBLISHER") or "none"
+    if kind not in ("none", "github"):
+        raise PublishError(f"unknown CEO_PUBLISHER {kind!r} (expected none or github)")
+
+    token = env.get("CEO_GITHUB_PUSH_TOKEN", "")
+    worker = env.get("CEO_WORKER_USER", "")
+
+    # C8: a token, or the GitHub publisher, requires workers in another UID.
+    if token or kind == "github":
+        if not worker:
+            raise PublishError(
+                "CEO_GITHUB_PUSH_TOKEN/CEO_PUBLISHER=github requires CEO_WORKER_USER "
+                "to run as a different UID"
+            )
+        try:
+            worker_uid = pwd.getpwnam(worker).pw_uid
+        except KeyError as exc:
+            raise PublishError(f"CEO_WORKER_USER {worker!r} does not exist") from exc
+        if worker_uid == os.getuid():
+            raise PublishError(
+                f"CEO_WORKER_USER {worker!r} has CEO's UID; workers must run as "
+                "a different UID"
+            )
+
+    if kind == "none":
+        return NonePublisher()
+
+    if not token:
+        raise PublishError("CEO_PUBLISHER=github requires CEO_GITHUB_PUSH_TOKEN")
+
+    repo = env.get("CEO_PLAN_REPO", "")
+    path = env.get("CEO_PLAN_REPO_DIR", "")
+    if not repo or not path:
+        raise PublishError("CEO_PLAN_REPO and CEO_PLAN_REPO_DIR are required for github")
+    return GitHubPublisher(repo=repo, path=Path(path).expanduser(), token=token)
+
+
+def _plan(conn, plan_id: int):
+    plan = conn.execute("SELECT * FROM plans WHERE id = ?", (plan_id,)).fetchone()
+    if plan is None:
+        raise PublishError(f"no plan {plan_id}")
+    return plan
+
+
+def _done_url(conn, plan_id: int, approved: str) -> str | None:
+    rows = conn.execute(
+        "SELECT detail FROM events WHERE plan_id = ? AND kind = 'publish.done' ORDER BY id",
+        (plan_id,),
+    )
+    for row in rows:
+        detail = _detail(row)
+        if detail.get("approved_sha") == approved:
+            url = detail.get("url")
+            return url if isinstance(url, str) else ""
+    return None
+
+
+def _detail(row) -> dict:
+    try:
+        detail = json.loads(row["detail"] or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return detail if isinstance(detail, dict) else {}
+
+
+def _recorded_commits(conn, plan_id: int, kind: str, branch: str) -> set[str]:
+    commits = set()
+    for row in conn.execute(
+        "SELECT detail FROM events WHERE plan_id = ? AND kind = ?", (plan_id, kind)
+    ):
+        detail = _detail(row)
+        if detail.get("branch") == branch and isinstance(detail.get("commit"), str):
+            commits.add(detail["commit"])
+    return commits
+
+
+def _local_tip(path: Path, branch: str) -> str:
+    result = subprocess.run(
+        ["git", *_GIT_SAFE, "-C", str(path), "rev-parse", "--verify", "--quiet",
+         f"refs/heads/{branch}"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if result.returncode != 0 or not result.stdout.strip():
+        raise PublishError(f"local branch {branch!r} does not exist")
+    return result.stdout.strip()
+
+
+@contextmanager
+def _askpass_env(token: str):
+    with tempfile.TemporaryDirectory(prefix="ceo-publish-") as tmp:
+        helper = Path(tmp) / "askpass"
+        helper.write_text(_ASKPASS.format(python=sys.executable), encoding="utf-8")
+        helper.chmod(0o700)
+        env = os.environ.copy()
+        env["CEO_GIT_PUSH_TOKEN"] = token
+        env["GIT_ASKPASS"] = str(helper)
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        yield env
+
+
+def _git(path: Path, args: list[str], token: str) -> subprocess.CompletedProcess:
+    with _askpass_env(token) as env:
+        try:
+            return subprocess.run(
+                ["git", "-c", "credential.helper=", *_GIT_SAFE, "-C", str(path), *args],
+                capture_output=True,
+                text=True,
+                timeout=300,
+                env=env,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise PublishError(f"git {args[0]} failed: {exc}") from exc
+
+
+def _remote_tip(path: Path, branch: str, token: str) -> str | None:
+    result = _git(path, ["ls-remote", "origin", f"refs/heads/{branch}"], token)
+    if result.returncode != 0:
+        raise PublishError(
+            f"git ls-remote failed: {_without_token(result.stderr.strip(), token)}"
+        )
+    for line in result.stdout.splitlines():
+        sha, _, ref = line.partition("\t")
+        if ref.strip() == f"refs/heads/{branch}" and sha.strip():
+            return sha.strip()
+    return None
+
+
+def push_branch(conn, plan_id: int, path: str | Path, branch: str, commit: str, token: str) -> str:
+    """Push ``commit`` as ``branch`` with the token's lease, or adopt CEO's own tip."""
+    path = Path(path)
+    if not branch.startswith("ceo/"):
+        record_event(
+            conn,
+            "publish.failed",
+            plan_id=plan_id,
+            detail={
+                "branch": branch,
+                "error": "only branches under ceo/ are pushed",
+            },
+        )
+        raise PublishError(f"refusing to push {branch!r}: only branches under ceo/ are published")
+
+    remote = _remote_tip(path, branch, token)
+    pushed = _recorded_commits(conn, plan_id, "publish.pushed", branch)
+    intents = _recorded_commits(conn, plan_id, "publish.intent", branch)
+    known = pushed | intents
+
+    if remote is None:
+        # D5: a missing remote branch is "must not exist", even if CEO pushed it
+        # before and it was deleted after merge.
+        lease = ""
+    elif remote == commit:
+        record_event(
+            conn,
+            "publish.pushed",
+            plan_id=plan_id,
+            detail={"branch": branch, "commit": commit, "adopted": True},
+        )
+        return commit
+    elif remote in known:
+        if remote not in pushed:
+            # F9: the remote matches an intent CEO recorded but never followed
+            # with publish.pushed. It is CEO's own earlier push; adopt it and
+            # use it as the lease target even if the plan was re-approved.
+            record_event(
+                conn,
+                "publish.pushed",
+                plan_id=plan_id,
+                detail={"branch": branch, "commit": remote, "adopted": True},
+            )
+        lease = remote
+    else:
+        record_event(
+            conn,
+            "publish.failed",
+            plan_id=plan_id,
+            detail={
+                "branch": branch,
+                "commit": commit,
+                "remote": remote,
+                "error": "remote branch has a commit CEO did not push; refusing to "
+                "overwrite or adopt it",
+            },
+        )
+        raise PublishError(
+            f"remote branch {branch!r} is at {remote}, which CEO never pushed"
+        )
+
+    record_event(
+        conn,
+        "publish.intent",
+        plan_id=plan_id,
+        detail={"branch": branch, "commit": commit},
+    )
+    result = _git(
+        path,
+        [
+            "push",
+            f"--force-with-lease=refs/heads/{branch}:{lease}",
+            "origin",
+            f"refs/heads/{branch}:refs/heads/{branch}",
+        ],
+        token,
+    )
+    if result.returncode != 0:
+        raise PublishError(
+            f"git push {branch} failed: {_without_token(result.stderr.strip(), token)}"
+        )
+    record_event(
+        conn,
+        "publish.pushed",
+        plan_id=plan_id,
+        detail={"branch": branch, "commit": commit},
+    )
+    return commit
+
+
+def _description(conn, plan_id: int, branch: str) -> str:
+    plan = _plan(conn, plan_id)
+    lines = [
+        f"## CEO result: {plan['change']}",
+        "",
+        f"Approved commit: `{plan['approved_sha']}`",
+        f"Integration branch: `{branch}`",
+        "",
+        "### Tasks",
+        "",
+    ]
+
+    tasks = conn.execute(
+        "SELECT id FROM tasks WHERE plan_id = ? AND tombstoned = 0 ORDER BY id",
+        (plan_id,),
+    ).fetchall()
+    for task in tasks:
+        run = conn.execute(
+            "SELECT * FROM runs WHERE plan_id = ? AND task_id = ? ORDER BY id DESC LIMIT 1",
+            (plan_id, task["id"]),
+        ).fetchone()
+        if run is None:
+            lines.append(f"- **{task['id']}** — no run recorded")
+            continue
+        lines.append(
+            f"- **{task['id']}** — commit `{run['commit_sha']}`; "
+            f"check `{run['check_command']}` exit {run['check_exit']}; "
+            f"model `{run['model']}`; cost {run['cost_usd']}"
+        )
+
+    lines.extend(["", "### Gates", ""])
+    gates = conn.execute(
+        "SELECT * FROM gates WHERE plan_id = ? ORDER BY id", (plan_id,)
+    ).fetchall()
+    for gate in gates:
+        task = f" task {gate['task_id']}" if gate["task_id"] else ""
+        lines.append(
+            f"- **{gate['kind']}**{task} — {gate['status']} "
+            f"by `{gate['decided_identity']}` via `{gate['decided_route']}`"
+        )
+
+    return "\n".join(lines) + "\n"
+
+
+def _without_token(text: str, token: str) -> str:
+    return text.replace(token, "[redacted]") if token else text
