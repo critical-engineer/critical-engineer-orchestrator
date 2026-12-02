@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.error
+import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -45,7 +46,7 @@ else:
 
 
 class PublishError(Exception):
-    pass
+    recorded = False  # True once push_branch has recorded it as publish.failed
 
 
 class Publisher:
@@ -109,16 +110,17 @@ class GitHubPublisher(Publisher):
             push_branch(conn, plan_id, self.path, branch, commit, self.token)
             url = self._open_or_update(conn, plan_id, branch)
         except PublishError as exc:
-            record_event(
-                conn,
-                "publish.failed",
-                plan_id=plan_id,
-                detail={
-                    "approved_sha": approved,
-                    "branch": branch,
-                    "error": _without_token(str(exc), self.token),
-                },
-            )
+            if not exc.recorded:  # one publish.failed per failure
+                record_event(
+                    conn,
+                    "publish.failed",
+                    plan_id=plan_id,
+                    detail={
+                        "approved_sha": approved,
+                        "branch": branch,
+                        "error": _without_token(str(exc), self.token),
+                    },
+                )
             raise
 
         record_event(
@@ -356,7 +358,7 @@ def push_branch(conn, plan_id: int, path: str | Path, branch: str, commit: str, 
                 "error": "only branches under ceo/ are pushed",
             },
         )
-        raise PublishError(f"refusing to push {branch!r}: only branches under ceo/ are published")
+        raise _recorded(PublishError(f"refusing to push {branch!r}: only branches under ceo/ are published"))
 
     remote = _remote_tip(path, branch, token)
     pushed = _recorded_commits(conn, plan_id, "publish.pushed", branch)
@@ -400,9 +402,9 @@ def push_branch(conn, plan_id: int, path: str | Path, branch: str, commit: str, 
                 "overwrite or adopt it",
             },
         )
-        raise PublishError(
+        raise _recorded(PublishError(
             f"remote branch {branch!r} is at {remote}, which CEO never pushed"
-        )
+        ))
 
     record_event(
         conn,
@@ -414,6 +416,7 @@ def push_branch(conn, plan_id: int, path: str | Path, branch: str, commit: str, 
         path,
         [
             "push",
+            "--no-follow-tags",  # only the branch, even if push.followTags is set
             f"--force-with-lease=refs/heads/{branch}:{lease}",
             "origin",
             f"refs/heads/{branch}:refs/heads/{branch}",
@@ -445,10 +448,12 @@ def _description(conn, plan_id: int, branch: str) -> str:
         "",
     ]
 
-    tasks = conn.execute(
-        "SELECT id FROM tasks WHERE plan_id = ? AND tombstoned = 0 ORDER BY id",
-        (plan_id,),
-    ).fetchall()
+    tasks = sorted(
+        conn.execute(
+            "SELECT id FROM tasks WHERE plan_id = ? AND tombstoned = 0", (plan_id,)
+        ).fetchall(),
+        key=lambda task: _task_order(task["id"]),
+    )
     for task in tasks:
         run = conn.execute(
             "SELECT * FROM runs WHERE plan_id = ? AND task_id = ? ORDER BY id DESC LIMIT 1",
@@ -469,12 +474,25 @@ def _description(conn, plan_id: int, branch: str) -> str:
     ).fetchall()
     for gate in gates:
         task = f" task {gate['task_id']}" if gate["task_id"] else ""
-        lines.append(
+        line = (
             f"- **{gate['kind']}**{task} — {gate['status']} "
             f"by `{gate['decided_identity']}` via `{gate['decided_route']}`"
         )
+        if gate["status"] == "denied" and gate["reason"]:
+            line += f": {gate['reason']}"
+        lines.append(line)
 
     return "\n".join(lines) + "\n"
+
+
+def _task_order(task_id: str) -> tuple:
+    """Sort "2.1" before "10.1": numeric parts compare as numbers."""
+    return tuple((0, int(part), "") if part.isdigit() else (1, 0, part) for part in task_id.split("."))
+
+
+def _recorded(exc: PublishError) -> PublishError:
+    exc.recorded = True
+    return exc
 
 
 def _without_token(text: str, token: str) -> str:
