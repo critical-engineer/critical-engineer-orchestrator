@@ -1,0 +1,39 @@
+# CEO execution metadata for gate-judge. One entry per task in tasks.md.
+# Checks run as the worker, in a clean export of the task's commit, with CEO's
+# venv (pytest, pyyaml) first on PATH.
+tasks:
+  "1.1":
+    depends_on: []
+    # The engineer signs off what "done" means before anything is built.
+    blast_radius: high
+    check: >-
+      test -f tests/test_judge.py && test ! -e ceo/judge.py &&
+      python -c "import ast,sys; t=ast.parse(open('tests/test_judge.py').read());
+      n=sum(isinstance(f,ast.FunctionDef) and f.name.startswith('test_') for f in ast.walk(t));
+      sys.exit(0 if n>=15 else 1)"
+  "2.1":
+    depends_on: ["1.1"]
+    # Handles an API key and the automatic-decision policy.
+    blast_radius: high
+    check: >-
+      python -m pytest tests/test_judge.py tests/test_budget.py tests/test_deploy.py -q &&
+      for s in CEO_JUDGE_API_URL CEO_JUDGE_MODEL CEO_JUDGE_API_KEY CEO_JUDGE_MAX_DIFF CEO_JUDGE_MAX_TOKENS
+      CEO_JUDGE_PRICE_IN CEO_JUDGE_PRICE_OUT; do grep -q "$s" docs/hosting.md &&
+      grep -q "^ *echo \"$s=\"" scripts/setup-box.sh || exit 1; done
+  "3.1":
+    depends_on: ["2.1"]
+    # Changes how every gate is asked.
+    blast_radius: high
+    check: >-
+      python -m pytest tests/test_checks.py tests/test_run.py tests/test_judge.py -q &&
+      grep -qi 'recommendation' docs/hosting.md
+  "4.1":
+    depends_on: ["3.1"]
+    # Changes who can decide gates, and migrates the ledger.
+    blast_radius: high
+    check: >-
+      python -m pytest tests/test_ledger.py tests/test_gates.py tests/test_run.py tests/test_judge.py -q &&
+      for s in CEO_JUDGE_AUTO CEO_JUDGE_MIN_SAMPLES CEO_JUDGE_MIN_AGREEMENT CEO_JUDGE_PROTECTED_PATHS;
+      do grep -q "$s" docs/hosting.md || exit 1; done &&
+      python -c "import re,sys; t=open('README.md').read(); p=re.search(r'4\. \*\*The Critical Engineer owns judgment.*?(?=\n6\. |\n## )', t, re.S);
+      sys.exit(0 if p and p.group(0).lower().count('judge') >= 2 else 1)"
