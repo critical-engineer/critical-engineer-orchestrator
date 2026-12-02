@@ -3,7 +3,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Publish a completed plan for review
-When every task of an approved plan is completed, CEO SHALL push the plan's integration branch and make one pull request for the plan against the protected branch ready for review, opening it if a review gate hasn't already opened it as a draft, so the engineer can review and merge it.
+When every task of an approved plan is completed and a real publisher is configured, CEO SHALL push the plan's integration branch and make one pull request for the plan against the protected branch ready for review, opening it if a review gate hasn't already opened it as a draft, so the engineer can review and merge it. With the `none` publisher nothing is pushed or opened (see Pluggable publisher).
 
 #### Scenario: Plan completed
 - **WHEN** every non-removed task of an approved plan is `completed`
