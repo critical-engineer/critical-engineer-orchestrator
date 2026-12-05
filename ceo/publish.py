@@ -4,11 +4,14 @@ A completed plan is pushed as ``ceo/<change>/integration`` and opened (or
 updated) as one pull request, with the plan's evidence taken only from the
 ledger. The GitHub token is handed to git through a ``GIT_ASKPASS`` helper and
 the environment of that one git process (C2, D4); GitHub API calls go through
-``ceo.notify.open_url`` (C5).
+``ceo.notify.open_url`` (C5). The token comes from a credential source: a fixed
+bot token, or a GitHub App that creates one per publish (``ceo.github_app``).
 
 Configuration (environment):
-  CEO_PUBLISHER          "none" (default) or "github"
-  CEO_GITHUB_PUSH_TOKEN  the bot token; never printed
+  CEO_PUBLISHER             "none" (default) or "github"
+  CEO_GITHUB_PUSH_TOKEN     the bot token; never printed
+  CEO_GITHUB_APP_CLIENT_ID  a GitHub App's client ID, instead of a bot token
+  CEO_GITHUB_APP_KEY_FILE   that App's private key file (root:ceo 0640)
   CEO_WORKER_USER        the isolated worker user (C8)
   CEO_PLAN_REPO          "owner/name" of the plan repository
   CEO_PLAN_REPO_DIR      CEO's own clone of that repository
@@ -18,6 +21,7 @@ import json
 import os
 import pwd
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -47,6 +51,7 @@ else:
 
 class PublishError(Exception):
     recorded = False  # True once push_branch has recorded it as publish.failed
+    status: int | None = None  # the HTTP status, when GitHub answered with an error
 
 
 class Publisher:
@@ -54,6 +59,23 @@ class Publisher:
 
     def publish(self, conn, plan_id: int) -> str | None:
         raise NotImplementedError
+
+    def redact(self, text: str) -> str:
+        """``text`` without any secret this publisher holds (D5)."""
+        return text
+
+
+class StaticToken:
+    """A credential source with one fixed bot token."""
+
+    def __init__(self, token: str):
+        self.value = token
+
+    def token(self) -> str:
+        return self.value
+
+    def secrets(self) -> list[str]:
+        return [self.value] if self.value else []
 
 
 class NonePublisher(Publisher):
@@ -80,7 +102,8 @@ class GitHubPublisher(Publisher):
         *,
         repo: str,
         path: str | Path,
-        token: str,
+        token: str = "",
+        credentials=None,
         api: str = "https://api.github.com",
         timeout: float = 30,
         base: str = "main",
@@ -89,7 +112,9 @@ class GitHubPublisher(Publisher):
             raise PublishError(f"not a GitHub repo name: {repo!r}")
         self.repo = repo
         self.path = Path(path)
-        self.token = token
+        self.token = token  # the bot token, if that is the credential
+        self.credentials = credentials if credentials is not None else StaticToken(token)
+        self._current = ""  # the token this publish uses (D4)
         self.api = api
         self.timeout = timeout
         self.base = base
@@ -106,8 +131,9 @@ class GitHubPublisher(Publisher):
             return done
 
         try:
+            self._current = self.credentials.token()  # once per publish (D4)
             commit = _local_tip(self.path, branch)
-            push_branch(conn, plan_id, self.path, branch, commit, self.token,
+            push_branch(conn, plan_id, self.path, branch, commit, self._current,
                         approved_sha=approved)
             url = self._open_or_update(conn, plan_id, branch)
         except PublishError as exc:
@@ -119,7 +145,7 @@ class GitHubPublisher(Publisher):
                     detail={
                         "approved_sha": approved,
                         "branch": branch,
-                        "error": _without_token(str(exc), self.token),
+                        "error": self.redact(str(exc)),
                     },
                 )
             raise
@@ -137,31 +163,13 @@ class GitHubPublisher(Publisher):
         )
         return url
 
+    def redact(self, text: str) -> str:
+        for secret in self.credentials.secrets():
+            text = _without_token(text, secret)
+        return text
+
     def _request(self, method: str, path: str, body: dict | None = None):
-        headers = {
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "critical-engineer-orchestrator",
-        }
-        if self.token:
-            headers["Authorization"] = f"Bearer {self.token}"
-        data = None
-        if body is not None:
-            data = json.dumps(body).encode("utf-8")
-            headers["Content-Type"] = "application/json"
-        url = self.api.rstrip("/") + path
-        check_transport(url, "GitHub API")
-        request = urllib.request.Request(url, data=data, headers=headers, method=method)
-        try:
-            raw = open_url(request, self.timeout)
-        except urllib.error.HTTPError as exc:
-            raise PublishError(f"GitHub {method} {path}: HTTP {exc.code}") from None
-        except ChannelError as exc:
-            raise PublishError(f"GitHub {method} {path}: {exc}") from None
-        try:
-            return json.loads(raw) if raw else None
-        except ValueError as exc:
-            raise PublishError(f"GitHub {method} {path}: response is not JSON") from exc
+        return api_request(self.api, self.timeout, method, path, body, self._current)
 
     def _find_pull(self, branch: str) -> dict | None:
         owner = self.repo.split("/", 1)[0]
@@ -185,7 +193,7 @@ class GitHubPublisher(Publisher):
 
     def _open_or_update(self, conn, plan_id: int, branch: str) -> str:
         # Free text (a denial reason) could quote the token; it never reaches the PR.
-        description = _without_token(_description(conn, plan_id, branch), self.token)
+        description = self.redact(_description(conn, plan_id, branch))
         existing = self._find_pull(branch)
         if existing is not None:
             number = existing.get("number")
@@ -216,6 +224,55 @@ class GitHubPublisher(Publisher):
         return url
 
 
+def api_request(api: str, timeout: float, method: str, path: str,
+                body: dict | None, bearer: str):
+    """One GitHub API call, HTTPS and no redirects (C5); errors as PublishError."""
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "critical-engineer-orchestrator",
+    }
+    if bearer:
+        headers["Authorization"] = f"Bearer {bearer}"
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    url = api.rstrip("/") + path
+    check_transport(url, "GitHub API")
+    request = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        raw = open_url(request, timeout)
+    except urllib.error.HTTPError as exc:
+        error = PublishError(f"GitHub {method} {path}: HTTP {exc.code}")
+        error.status = exc.code
+        raise error from None
+    except ChannelError as exc:
+        raise PublishError(f"GitHub {method} {path}: {exc}") from None
+    try:
+        return json.loads(raw) if raw else None
+    except ValueError as exc:
+        raise PublishError(f"GitHub {method} {path}: response is not JSON") from exc
+
+
+def _check_key_file(path: str) -> None:
+    """C4: a regular file that nobody but its owner and group can use."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        raise PublishError(f"CEO_GITHUB_APP_KEY_FILE {path!r} doesn't exist") from None
+    if stat.S_ISLNK(info.st_mode):
+        raise PublishError(f"CEO_GITHUB_APP_KEY_FILE {path!r} is a symbolic link")
+    if not stat.S_ISREG(info.st_mode):
+        raise PublishError(f"CEO_GITHUB_APP_KEY_FILE {path!r} isn't a regular file")
+    if info.st_mode & 0o007:
+        raise PublishError(
+            f"CEO_GITHUB_APP_KEY_FILE {path!r} can be used by others; make it root:ceo 0640"
+        )
+    if not os.access(path, os.R_OK):
+        raise PublishError(f"CEO can't read CEO_GITHUB_APP_KEY_FILE {path!r}")
+
+
 def publisher_from_env(env: dict[str, str] | None = None) -> Publisher:
     env = os.environ if env is None else env
     kind = env.get("CEO_PUBLISHER") or "none"
@@ -223,14 +280,17 @@ def publisher_from_env(env: dict[str, str] | None = None) -> Publisher:
         raise PublishError(f"unknown CEO_PUBLISHER {kind!r} (expected none or github)")
 
     token = env.get("CEO_GITHUB_PUSH_TOKEN", "")
+    client_id = env.get("CEO_GITHUB_APP_CLIENT_ID", "")
+    key_file = env.get("CEO_GITHUB_APP_KEY_FILE", "")
     worker = env.get("CEO_WORKER_USER", "")
 
-    # C8: a token, or the GitHub publisher, requires workers in another UID.
-    if token or kind == "github":
+    # C8, C4: a token, App settings, or the GitHub publisher require workers in
+    # another UID.
+    if token or client_id or key_file or kind == "github":
         if not worker:
             raise PublishError(
-                "CEO_GITHUB_PUSH_TOKEN/CEO_PUBLISHER=github requires CEO_WORKER_USER "
-                "to run as a different UID"
+                "a GitHub token, GitHub App settings or CEO_PUBLISHER=github require "
+                "CEO_WORKER_USER to run as a different UID"
             )
         try:
             worker_uid = pwd.getpwnam(worker).pw_uid
@@ -242,17 +302,41 @@ def publisher_from_env(env: dict[str, str] | None = None) -> Publisher:
                 "a different UID"
             )
 
+    if key_file:
+        _check_key_file(key_file)
+
     if kind == "none":
         return NonePublisher()
 
-    if not token:
-        raise PublishError("CEO_PUBLISHER=github requires CEO_GITHUB_PUSH_TOKEN")
+    # C2: exactly one complete kind of credential.
+    if token and (client_id or key_file):
+        raise PublishError(
+            "both CEO_GITHUB_PUSH_TOKEN and GitHub App settings are set; use one"
+        )
+    if (client_id or key_file) and not (client_id and key_file):
+        raise PublishError(
+            "a GitHub App needs both CEO_GITHUB_APP_CLIENT_ID and CEO_GITHUB_APP_KEY_FILE"
+        )
+    if not token and not client_id:
+        raise PublishError(
+            "CEO_PUBLISHER=github requires CEO_GITHUB_PUSH_TOKEN or a GitHub App"
+        )
 
     repo = env.get("CEO_PLAN_REPO", "")
     path = env.get("CEO_PLAN_REPO_DIR", "")
     if not repo or not path:
         raise PublishError("CEO_PLAN_REPO and CEO_PLAN_REPO_DIR are required for github")
-    return GitHubPublisher(repo=repo, path=Path(path).expanduser(), token=token)
+    if not client_id:
+        return GitHubPublisher(repo=repo, path=Path(path).expanduser(), token=token)
+    if not _REPO.fullmatch(repo):
+        raise PublishError(f"not a GitHub repo name: {repo!r}")
+    from ceo.github_app import GitHubApp  # it imports this module
+
+    return GitHubPublisher(
+        repo=repo,
+        path=Path(path).expanduser(),
+        credentials=GitHubApp(client_id=client_id, key_file=key_file, repo=repo),
+    )
 
 
 def _plan(conn, plan_id: int):
