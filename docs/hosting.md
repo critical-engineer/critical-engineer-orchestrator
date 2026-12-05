@@ -76,7 +76,9 @@ that one process's environment) and to its GitHub API calls. Signing uses the
    Read and write* and *Pull requests: Read and write*, nothing else, and *Only
    on this account*.
 2. Install it on **this repository only**.
-3. Generate a private key, and copy the downloaded `.pem` to the box as
+3. Generate a private key (the App's settings, *Credentials → Key pairs → New
+   key*; older layouts have *Private keys → Generate a private key* at the
+   bottom of the General page), and copy the downloaded `.pem` to the box as
    `/etc/ceo/github-app.pem`, owned `root:ceo` with mode `0640`. Delete the
    download afterwards. CEO refuses to start if the file is a symbolic link,
    isn't a regular file, or can be used by others. When this setting is set,
