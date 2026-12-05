@@ -9,7 +9,7 @@ tasks:
     check: >-
       test -f tests/test_github_app.py && test ! -e ceo/github_app.py &&
       python -c "import ast,sys; t=ast.parse(open('tests/test_github_app.py').read());
-      n=sum(isinstance(f,ast.FunctionDef) and f.name.startswith('test_') for f in ast.walk(t));
+      n=len({f.name for f in t.body if isinstance(f,ast.FunctionDef) and f.name.startswith('test_')});
       sys.exit(0 if n>=14 else 1)"
   "2.1":
     depends_on: ["1.1"]

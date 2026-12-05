@@ -5,15 +5,16 @@
 publish-results lets CEO publish with one long-lived token: a personal access token of a bot
 account. GitHub recommends a GitHub App for long-lived automation instead. An App doesn't depend
 on a person or take a seat, its tokens expire after an hour, and it can be installed on just the
-plan repository. CEO should publish as an App before publishing is turned on, so the box never
-holds a credential that stays valid for months.
+plan repository. CEO should be able to publish as an App, so publishing can be turned on without
+a credential on the box that stays valid for months. A bot token stays possible, but the App is
+the recommended setup.
 
 ## What Changes
 
 - CEO can publish as a GitHub App. For each publish it signs a short-lived JWT with the App's
   private key, looks up the App's installation on the plan repository, and creates an
   installation token limited to that repository, with contents and pull requests write. The push
-  and the API calls use that token exactly as they use the bot token today.
+  and the pull request calls use that token exactly as they use the bot token today.
 - The App's private key is kept in a file that only CEO can read. CEO refuses to start if the
   file is readable by anyone else, or if workers aren't isolated.
 - The token, the JWT and the key never appear in a command line, the ledger, chat or logs, as

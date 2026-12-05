@@ -27,7 +27,7 @@ dependency is `pyyaml`.
 ## Constraints
 
 - C1. Standard library only, plus the `openssl` command-line tool for RS256 signing. `openssl` runs through `subprocess` with an argument list (no shell).
-- C2. Exactly one kind of credential: CEO refuses to start with both a bot token and App settings, or with only one of `CEO_GITHUB_APP_CLIENT_ID` and `CEO_GITHUB_APP_KEY_FILE`.
+- C2. Exactly one kind of credential when the GitHub publisher is selected: CEO refuses to start with both a bot token and App settings, or with only one of `CEO_GITHUB_APP_CLIENT_ID` and `CEO_GITHUB_APP_KEY_FILE`. The `none` publisher without credentials starts as before.
 - C3. The key's contents, a JWT and an installation token never appear in a command line, a remote URL, git configuration, the ledger, chat or logs. The key reaches `openssl` only as a file path.
 - C4. At startup CEO refuses an App key file that is a symbolic link, isn't a regular file, or has any permission bit for others (mode & 0o007), and refuses App settings without isolated workers, as publish-results C8 does for a token.
 - C5. Every GitHub call, including the installation lookup and token creation, goes through `open_url` and `check_transport` (HTTPS, no redirects).
@@ -54,12 +54,12 @@ dependency is `pyyaml`.
   Rejected: the key in `/etc/ceo/env` (a multi-line PEM doesn't fit an environment file, and the key would sit in CEO's environment); the App ID instead of the client ID (GitHub recommends the client ID as the JWT's `iss`); a separate setting to choose the kind of credential (C2 already makes the choice unambiguous).
 - D2. The JWT is built in Python (header `{"alg":"RS256","typ":"JWT"}`; claims `iat` = now − 60 s, `exp` = now + 540 s, `iss` = client ID) and signed by `openssl dgst -sha256 -sign <key file>`, with the signing input on stdin and the signature read from stdout. A failure of `openssl` raises `PublishError` with its message, not its input.
   Rejected: the `cryptography` package or PyJWT (a new dependency for one signature); RSA in Python (hand-written cryptography); a 10-minute `exp` (no margin for clock drift).
-- D3. Each publish creates a fresh installation token: `GET /repos/{owner}/{repo}/installation` with the JWT, then `POST /app/installations/{id}/access_tokens` with `repositories: [<repo name>]` and `permissions: {contents: write, pull_requests: write}`. The token lives only in memory for that publish.
+- D3. Each publish creates a fresh installation token: `GET /repos/{owner}/{repo}/installation` with the JWT, then `POST /app/installations/{id}/access_tokens` with `repositories: [<repo name>]` and `permissions: {contents: write, pull_requests: write}`, also with the JWT. The push and the pull request calls use the installation token. It lives only in memory, and only until the next publish replaces it (D5).
   Rejected: caching tokens until they expire (publishing is rare, and a cache adds expiry handling for one saved call); setting the installation ID by hand (the lookup also proves the App is installed on this repository); an unrestricted token (it would carry everything the App was granted).
 - D4. `GitHubPublisher` gets its token from a credential source with one method, `token()`, called once at the start of each publish: a fixed bot token, or the App, which creates one as D3 describes. Everything after that is unchanged: the askpass helper, the push and the API calls (C7). A failure to get a token is a `PublishError`, recorded as `publish.failed`.
   Rejected: a separate `GitHubAppPublisher` (it would duplicate the push, lease and pull request logic).
-- D5. The publisher removes secrets from text itself: `redact(text)` replaces the bot token, and every JWT and installation token it created in this process, with `[redacted]`. The loop calls `publisher.redact` instead of reading `publisher.token`.
-  Rejected: redacting by pattern (`ghs_…` tokens are changing format, and a JWT has no fixed prefix that is safe to rely on).
+- D5. The publisher removes secrets from text itself: `redact(text)` replaces the bot token, and the JWT and installation token of the latest publish, with `[redacted]`. Starting a publish replaces the previous one's, so the publisher holds at most one of each. The loop calls `publisher.redact` instead of reading `publisher.token`, after `publish()` has returned or raised.
+  Rejected: redacting by pattern (`ghs_…` tokens are changing format, and a JWT has no fixed prefix that is safe to rely on); discarding them when `publish()` returns (the loop redacts the error after that); keeping every one created in the process (the list would grow, holding tokens for no purpose).
 
 ## Risks / Trade-offs
 
