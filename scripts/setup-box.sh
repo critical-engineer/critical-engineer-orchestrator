@@ -134,6 +134,10 @@ if [ ! -f /etc/ceo/env ]; then
     echo "CEO_GITHUB_PUSH_TOKEN="
     echo "# The bot's GitHub login; it may never be one of the engineer's logins."
     echo "CEO_GITHUB_BOT="
+    echo "# Or publish as a GitHub App (recommended): its client ID and private key file"
+    echo "# (/etc/ceo/github-app.pem, root:ceo 0640), with the token empty."
+    echo "CEO_GITHUB_APP_CLIENT_ID="
+    echo "CEO_GITHUB_APP_KEY_FILE="
     echo "CEO_BUDGET_USD=20"
     echo "CEO_INTERVAL=60"
     if [ -n "$SEED_ENV" ]; then
@@ -188,6 +192,18 @@ blocked_for_worker() {
     *)    echo "  WARN $desc: root couldn't reach $url either (curl exit $got), so this can't be tested here" ;;
   esac
 }
+# check_app_key <settings file>: with a GitHub App configured, openssl is there
+# to sign its JWT, CEO can read the key, and the worker can't.
+check_app_key() {
+  local key
+  key=$(sed -n 's/^CEO_GITHUB_APP_KEY_FILE=//p' "$1" | tail -n 1)
+  key=${key%\"}; key=${key#\"}
+  [ -n "$key" ] || return 0
+  if command -v openssl >/dev/null 2>&1; then ok "openssl is installed (it signs the GitHub App JWT)"
+  else bad "openssl isn't installed, so CEO can't sign the GitHub App JWT"; fi
+  expect_exit 0 "ceo can read the GitHub App key"      runuser -u ceo -- test -r "$key"
+  expect_exit 1 "worker can't read the GitHub App key" as_worker test -r "$key"
+}
 # is_worker_probe <pid>: a live (not zombie) `sleep` owned by the worker.
 is_worker_probe() {
   local info
@@ -199,6 +215,7 @@ is_worker_probe() {
 if as_worker true; then ok "can run commands as the worker"; else bad "can't run commands as the worker"; fi
 expect_exit 0 "worker can read its own home"            as_worker test -r /var/lib/ceo-worker
 expect_exit 1 "worker can't read CEO's settings"        as_worker test -r /etc/ceo/env
+check_app_key /etc/ceo/env
 expect_exit 1 "worker can't read CEO's home or ledger"  as_worker test -r /var/lib/ceo
 # Read (-r) lists a directory; search (-x) is enough to open a file by its path.
 if as_worker bash -c 'for d in /home/* /root; do [ -e "$d" ] || continue; { test -r "$d" || test -x "$d"; } && { echo "$d"; exit 1; }; done; exit 0'

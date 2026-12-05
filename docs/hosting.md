@@ -77,7 +77,9 @@ leaves CEO's memory. Signing uses the `openssl` command-line tool.
 3. Generate a private key, and copy the downloaded `.pem` to the box as
    `/etc/ceo/github-app.pem`, owned `root:ceo` with mode `0640`. Delete the
    download afterwards. CEO refuses to start if the file is a symbolic link,
-   isn't a regular file, or can be used by others.
+   isn't a regular file, or can be used by others. When this setting is set,
+   the setup script also checks that `openssl` is installed, that CEO can read
+   the key, and, from the worker's side, that the worker can't.
 4. In `/etc/ceo/env`: `CEO_PUBLISHER=github`, `CEO_GITHUB_APP_CLIENT_ID` (on
    the App's page), `CEO_GITHUB_APP_KEY_FILE=/etc/ceo/github-app.pem`,
    `CEO_GITHUB_BOT=<app-slug>[bot]`, and `CEO_GITHUB_PUSH_TOKEN` empty.
