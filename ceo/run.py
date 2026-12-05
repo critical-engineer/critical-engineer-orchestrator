@@ -312,7 +312,7 @@ class Orchestrator:
     def _publish_failed(
         self, plan: sqlite3.Row, approved: str, exc: BaseException, before: int
     ) -> None:
-        error = self._without_token(str(exc))
+        error = self.publisher.redact(str(exc))  # every secret it holds (D5)
         recorded = self.conn.execute(
             "SELECT 1 FROM events WHERE plan_id = ? AND kind = 'publish.failed' AND id > ?",
             (plan["id"], before),
@@ -347,10 +347,6 @@ class Orchestrator:
                    plan_id=plan["id"], plan=plan["change"])
         except ChannelError:
             pass  # recorded as notify.failed; tried again next cycle
-
-    def _without_token(self, text: str) -> str:
-        token = getattr(self.publisher, "token", "")
-        return text.replace(token, "[redacted]") if token else text
 
     def _redeliver_questions(self, plan: sqlite3.Row) -> None:
         """Re-send the question for any open gate whose question never arrived.
