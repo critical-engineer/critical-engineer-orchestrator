@@ -83,12 +83,19 @@ class FakePublisher:
         self.calls = []
         self.error = None
         self.token = ""
+        self.secrets = []  # what it created this publish, like a GitHub App's JWT and token
 
     def publish(self, conn, plan_id):
         self.calls.append(plan_id)
         if self.error is not None:
             raise self.error
         return self.url
+
+    def redact(self, text):
+        for secret in [self.token, *self.secrets]:
+            if secret:
+                text = text.replace(secret, "[redacted]")
+        return text
 
 
 def git(cwd, *args):
@@ -620,3 +627,45 @@ def test_a_publish_failure_is_retried_and_asked_about_once(world):
     orch.cycle()
     assert len(event_details(conn, "publish.done")) == 1
     assert len(publisher.calls) == 4
+
+
+def test_a_secret_the_publisher_created_never_reaches_the_ledger_or_chat(world):
+    from ceo.publish import PublishError
+
+    orch, conn, chat = world["orch"], world["conn"], world["chat"]
+    run_to_completion(orch)
+    minted = "ghs_installation_token_do_not_leak"
+    jwt = "eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiJ4In0.c2lnbmF0dXJl"
+    publisher = FakePublisher()
+    publisher.secrets = [jwt, minted]  # no fixed .token: an App creates its own
+    publisher.error = PublishError(f"push denied for {minted} (signed {jwt})")
+    orch.publisher = publisher
+
+    logged = "\n".join(orch.cycle())
+    assert "publish failed" in logged and minted not in logged and jwt not in logged
+    recorded = json.dumps([row[0] for row in conn.execute("SELECT detail FROM events")])
+    assert minted not in recorded and jwt not in recorded
+    blocked = [m for m in chat.sent if "[CEO] blocked" in m]
+    assert len(blocked) == 1 and "push denied" in blocked[0]
+    assert minted not in blocked[0] and jwt not in blocked[0]
+
+
+def test_a_failure_while_recording_a_publish_failure_doesnt_leak_its_secrets(world, monkeypatch):
+    from ceo.publish import PublishError
+
+    orch, conn = world["orch"], world["conn"]
+    run_to_completion(orch)
+    minted = "ghs_installation_token_do_not_leak"
+    publisher = FakePublisher()
+    publisher.secrets = [minted]
+    publisher.error = PublishError(f"push denied for {minted}")
+    orch.publisher = publisher
+
+    def chat_down(*args):
+        raise RuntimeError("recording failed")
+
+    monkeypatch.setattr(orch, "_notify_publish_failed", chat_down)
+    orch.cycle()
+    errors = [row[0] for row in conn.execute("SELECT detail FROM events WHERE kind = 'cycle.error'")]
+    assert errors and "recording failed" in errors[0]
+    assert minted not in json.dumps(errors)

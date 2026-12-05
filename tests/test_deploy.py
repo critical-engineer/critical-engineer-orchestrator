@@ -146,7 +146,7 @@ def run_helpers(tmp_path, body: str, stubs: dict[str, str]) -> str:
     program = "\n".join([
         'ok() { echo "ok $*"; }', 'bad() { echo "FAIL $*"; }', 'as_worker() { WORKER=1 "$@"; }',
         shell_function("expect_exit"), shell_function("blocked_for_worker"), shell_function("is_worker_probe"),
-        shell_function("stop_ceo"), body,
+        shell_function("stop_ceo"), shell_function("check_app_key"), body,
     ])
     env = {"PATH": f"{bin_dir}:/usr/bin:/bin"}
     return subprocess.run(["bash", "-c", program], env=env, capture_output=True, text=True, check=True).stdout
@@ -220,3 +220,52 @@ def test_seeded_chat_settings_include_signal():
 def test_home_directories_are_checked_for_entry_not_only_reading():
     script = SCRIPT.read_text()
     assert '{ test -r "$d" || test -x "$d"; }' in script
+
+
+def test_the_settings_file_offers_the_github_app_settings_empty():
+    script = SCRIPT.read_text()
+    for setting in ("CEO_GITHUB_APP_CLIENT_ID", "CEO_GITHUB_APP_KEY_FILE"):
+        assert f'echo "{setting}="' in script
+
+
+def test_a_github_app_key_is_checked_only_when_configured(tmp_path):
+    settings = tmp_path / "env"
+    settings.write_text("CEO_PUBLISHER=none\nCEO_GITHUB_APP_KEY_FILE=\n")
+    out = run_helpers(tmp_path / "none", f"check_app_key {settings}", {"runuser": "exit 99"})
+    assert out == ""
+
+
+def test_a_github_app_key_must_be_readable_by_ceo_and_not_by_the_worker(tmp_path):
+    key = tmp_path / "github-app.pem"
+    key.write_text("key")
+    settings = tmp_path / "env"
+    settings.write_text(f'CEO_GITHUB_APP_KEY_FILE="{key}"\n')
+    # runuser -u ceo -- <command>: the stub runs the command itself.
+    stubs = {"runuser": 'shift 3; exec "$@"', "openssl": "exit 0"}
+    out = run_helpers(tmp_path / "a", f"as_worker() {{ return 1; }}; check_app_key {settings}", stubs)
+    assert out.splitlines() == ["ok openssl is installed (it signs the GitHub App JWT)",
+                                "ok ceo can read the GitHub App key",
+                                "ok worker can't read the GitHub App key"]
+    # The worker can read it: a failure.
+    out = run_helpers(tmp_path / "b", f"as_worker() {{ return 0; }}; check_app_key {settings}", stubs)
+    assert "FAIL worker can't read the GitHub App key" in out
+    # No openssl: a failure.
+    out = run_helpers(tmp_path / "c", f"command() {{ return 1; }}; as_worker() {{ return 1; }}; check_app_key {settings}", stubs)
+    assert "FAIL openssl isn't installed" in out
+
+
+def test_the_github_app_key_check_runs_with_the_worker_checks():
+    script = SCRIPT.read_text()
+    assert script.index("check_app_key /etc/ceo/env") > script.index('say "checking the sandbox from the worker\'s side"')
+
+
+def test_a_quoted_github_app_key_path_is_unquoted(tmp_path):
+    key = tmp_path / "github-app.pem"
+    key.write_text("key")
+    stubs = {"runuser": 'shift 3; exec "$@"', "openssl": "exit 0"}
+    for quote in ('"', "'", "", "  "):  # "  ": an indented line, which systemd accepts too
+        settings = tmp_path / f"env{len(quote)}{ord(quote[0]) if quote else 0}"
+        line = f"CEO_GITHUB_APP_KEY_FILE={quote}{key}{quote}" if quote.strip() or not quote else f"{quote}CEO_GITHUB_APP_KEY_FILE={key}"
+        settings.write_text(line + "\n")
+        out = run_helpers(tmp_path / f"run-{settings.name}", f"as_worker() {{ return 1; }}; check_app_key {settings}", stubs)
+        assert "ok ceo can read the GitHub App key" in out, quote

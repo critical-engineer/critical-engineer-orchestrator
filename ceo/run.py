@@ -261,19 +261,27 @@ class Orchestrator:
             if self._publish_event(plan["id"], "publish.skipped", approved):
                 return
             before = self._last_event_id()
+            failure = None
             try:
                 self.publisher.publish(self.conn, plan["id"])
             except Exception as exc:  # the none publisher has nothing to fail, but keep the loop alive
-                self._publish_failed(plan, approved, exc, before)
+                failure = exc
+            if failure is not None:
+                self._publish_failed(plan, approved, failure, before)
                 return
             self._record_skipped(plan, approved)
             self.log.append(f"{plan['change']}: publishing skipped (no publisher configured)")
             return
         before = self._last_event_id()
+        failure = None
         try:
             url = self.publisher.publish(self.conn, plan["id"])
         except Exception as exc:
-            self._publish_failed(plan, approved, exc, before)
+            failure = exc
+        if failure is not None:
+            # Outside the except block: if recording the failure fails, its
+            # traceback doesn't chain this error, which can hold secrets.
+            self._publish_failed(plan, approved, failure, before)
             return
         if self._publish_event(plan["id"], "publish.done", approved):
             self.log.append(f"{plan['change']}: published {url}")
@@ -312,7 +320,7 @@ class Orchestrator:
     def _publish_failed(
         self, plan: sqlite3.Row, approved: str, exc: BaseException, before: int
     ) -> None:
-        error = self._without_token(str(exc))
+        error = self.publisher.redact(str(exc))  # every secret it holds (D5)
         recorded = self.conn.execute(
             "SELECT 1 FROM events WHERE plan_id = ? AND kind = 'publish.failed' AND id > ?",
             (plan["id"], before),
@@ -347,10 +355,6 @@ class Orchestrator:
                    plan_id=plan["id"], plan=plan["change"])
         except ChannelError:
             pass  # recorded as notify.failed; tried again next cycle
-
-    def _without_token(self, text: str) -> str:
-        token = getattr(self.publisher, "token", "")
-        return text.replace(token, "[redacted]") if token else text
 
     def _redeliver_questions(self, plan: sqlite3.Row) -> None:
         """Re-send the question for any open gate whose question never arrived.
