@@ -263,8 +263,9 @@ def test_a_quoted_github_app_key_path_is_unquoted(tmp_path):
     key = tmp_path / "github-app.pem"
     key.write_text("key")
     stubs = {"runuser": 'shift 3; exec "$@"', "openssl": "exit 0"}
-    for quote in ('"', "'", ""):
-        settings = tmp_path / f"env{len(quote)}{ord(quote) if quote else 0}"
-        settings.write_text(f"CEO_GITHUB_APP_KEY_FILE={quote}{key}{quote}\n")
+    for quote in ('"', "'", "", "  "):  # "  ": an indented line, which systemd accepts too
+        settings = tmp_path / f"env{len(quote)}{ord(quote[0]) if quote else 0}"
+        line = f"CEO_GITHUB_APP_KEY_FILE={quote}{key}{quote}" if quote.strip() or not quote else f"{quote}CEO_GITHUB_APP_KEY_FILE={key}"
+        settings.write_text(line + "\n")
         out = run_helpers(tmp_path / f"run-{settings.name}", f"as_worker() {{ return 1; }}; check_app_key {settings}", stubs)
         assert "ok ceo can read the GitHub App key" in out, quote

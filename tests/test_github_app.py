@@ -430,3 +430,10 @@ def test_only_a_worker_outside_the_keys_owner_and_group_is_safe(world):
     assert not readable(info, 1001, [3000])  # neither
     owner_only = os.stat_result((0o100600, 0, 0, 1, 1000, 2000, 10, 0, 0, 0))
     assert not readable(owner_only, 1001, [2000])  # the group can't read it
+
+
+def test_a_publisher_that_holds_a_token_redacts_it_by_default(world):
+    class Custom(world["publish"].Publisher):  # an out-of-tree publisher without its own redact
+        token = "ghp_custom_secret_do_not_leak"
+
+    assert Custom().redact("denied for ghp_custom_secret_do_not_leak") == "denied for [redacted]"

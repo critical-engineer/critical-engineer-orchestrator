@@ -62,7 +62,7 @@ class Publisher:
 
     def redact(self, text: str) -> str:
         """``text`` without any secret this publisher holds (D5)."""
-        return text
+        return _without_token(text, getattr(self, "token", "") or "")
 
 
 class StaticToken:

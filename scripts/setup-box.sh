@@ -196,7 +196,8 @@ blocked_for_worker() {
 # to sign its JWT, CEO can read the key, and the worker can't.
 check_app_key() {
   local key
-  key=$(sed -n 's/^CEO_GITHUB_APP_KEY_FILE=//p' "$1" | tail -n 1)
+  # Indented lines count too: systemd's EnvironmentFile accepts them.
+  key=$(sed -n 's/^[[:space:]]*CEO_GITHUB_APP_KEY_FILE=//p' "$1" | tail -n 1)
   case "$key" in  # systemd accepts either quote style
     \"*\") key=${key#\"}; key=${key%\"} ;;
     \'*\') key=${key#\'}; key=${key%\'} ;;
