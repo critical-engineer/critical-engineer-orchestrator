@@ -611,3 +611,88 @@ def test_the_none_publisher_records_skipped_and_a_later_github_publisher_publish
     assert publisher(world).publish(conn, plan_id) == PR_URL
     assert push_calls(world["recorder"].calls())
     assert event_details(conn, "publish.done")
+
+
+# -- follow-ups from the review of publish-results ---------------------------
+
+
+def test_a_refused_push_records_one_failure(world):
+    plan_id, _ = make_plan(world)
+    repos = world["repos"]
+    unknown = repos.ceo_commit({"other.txt": "someone else\n"}, "someone else",
+                               "other-branch", base=repos.base)
+    repos.push_ref(unknown, f"refs/heads/{world['integration']}")
+    with pytest.raises(world["publish"].PublishError):
+        publisher(world).publish(world["conn"], plan_id)
+    failed = event_details(world["conn"], "publish.failed")
+    assert len(failed) == 1
+    assert failed[0]["approved_sha"] == repos.base  # attributable to the plan version
+
+
+def test_the_push_publishes_no_tags_even_when_git_would_follow_them(world):
+    plan_id, commits = make_plan(world)
+    repos = world["repos"]
+    git(repos.ceo, "tag", "-a", "planted", "-m", "planted", commits["1.1"])
+    git(repos.ceo, "config", "push.followTags", "true")
+    publisher(world).publish(world["conn"], plan_id)
+    assert repos.remote_tip(world["integration"]) == commits["1.2"]
+    assert git(repos.origin, "tag") == ""
+
+
+def test_the_pr_description_gives_denial_reasons_and_orders_tasks_by_number(world):
+    tasks = [("10.1", "pytest -q", 0, "opencode/model-a", 1.0),
+             ("2.1", "pytest -q", 0, "opencode/model-a", 1.0)]
+    plan_id, commits = make_plan(world, tasks)
+    conn = world["conn"]
+    open_gate(conn, plan_id, "high_radius", {"task": "2.1", "commit": commits["2.1"]}, task_id="2.1")
+    gate = conn.execute("SELECT id FROM gates WHERE plan_id = ?", (plan_id,)).fetchone()[0]
+    decide_gate(conn, gate, "denied", route="chat", identity=ME, engineer=ENGINEER,
+                reason="the token is in the helper's arguments")
+    publisher(world).publish(conn, plan_id)
+    body = pr_body(world["api"])
+    assert body.index("**2.1**") < body.index("**10.1**")
+    assert "the token is in the helper's arguments" in body
+
+
+def test_the_askpass_helper_gives_the_token_only_for_the_password(world):
+    module = world["publish"]
+    with module._askpass_env(TOKEN) as env:
+        helper = env["GIT_ASKPASS"]
+        assert TOKEN not in Path(helper).read_text()
+
+        def ask(prompt):
+            return subprocess.run([helper, prompt], env=env, capture_output=True, text=True, check=False)
+
+        assert ask("Username for 'https://github.com': ").stdout.strip() == "x-access-token"
+        assert ask("Password for 'https://x-access-token@github.com': ").stdout.strip() == TOKEN
+        assert ask("Something else: ").returncode != 0
+
+
+def test_no_child_process_gets_the_token_in_its_arguments(world, monkeypatch):
+    started = []
+    real = subprocess.Popen
+
+    class Recording(real):
+        def __init__(self, args, *rest, **kwargs):
+            started.append([str(a) for a in args] if not isinstance(args, str) else [args])
+            super().__init__(args, *rest, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", Recording)
+    plan_id, _ = make_plan(world)
+    started.clear()
+    publisher(world).publish(world["conn"], plan_id)
+    assert started
+    assert all(TOKEN not in arg for argv in started for arg in argv)
+
+
+def test_a_denial_reason_never_puts_the_token_in_the_pr(world):
+    plan_id, commits = make_plan(world)
+    conn = world["conn"]
+    open_gate(conn, plan_id, "high_radius", {"task": "1.1", "commit": commits["1.1"]}, task_id="1.1")
+    gate = conn.execute("SELECT id FROM gates WHERE plan_id = ?", (plan_id,)).fetchone()[0]
+    decide_gate(conn, gate, "denied", route="chat", identity=ME, engineer=ENGINEER,
+                reason=f"the helper's arguments contain {TOKEN}")
+    publisher(world).publish(conn, plan_id)
+    body = pr_body(world["api"])
+    assert TOKEN not in body
+    assert "the helper's arguments contain [redacted]" in body
