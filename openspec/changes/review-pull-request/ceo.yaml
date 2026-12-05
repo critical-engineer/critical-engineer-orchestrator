@@ -9,13 +9,13 @@ tasks:
     check: >-
       test -f tests/test_review_pr.py &&
       python -c "import ast,sys; t=ast.parse(open('tests/test_review_pr.py').read());
-      n=sum(isinstance(f,ast.FunctionDef) and f.name.startswith('test_') for f in ast.walk(t));
+      n=len({f.name for f in t.body if isinstance(f,ast.FunctionDef) and f.name.startswith('test_')});
       sys.exit(0 if n>=10 else 1)"
   "2.1":
     depends_on: ["1.1"]
     # Handles the token: the engineer reviews the implementation too.
     blast_radius: high
-    check: "python -m pytest tests/test_review_pr.py tests/test_publish.py -q"
+    check: "python -m pytest tests/test_review_pr.py tests/test_publish.py tests/test_github_app.py -q"
   "3.1":
     depends_on: ["2.1"]
     # Changes the executor and the loop.
