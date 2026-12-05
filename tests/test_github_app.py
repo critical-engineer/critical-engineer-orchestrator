@@ -88,7 +88,7 @@ def make_key(directory: Path) -> tuple[Path, Path]:
                     "-out", str(key)], check=True, capture_output=True)
     subprocess.run([OPENSSL, "pkey", "-in", str(key), "-pubout", "-out", str(public)],
                    check=True, capture_output=True)
-    key.chmod(0o640)
+    key.chmod(0o600)  # owner only: the test's stand-in worker may share this user's groups
     return key, public
 
 
@@ -272,17 +272,21 @@ def test_errors_and_redact_hide_the_jwt_and_token_after_a_failed_publish(world):
         assert APP_TOKEN not in dumped and jwt not in dumped, kind
 
 
-def test_a_new_publish_replaces_the_secrets_redact_knows(world):
+def test_a_new_publish_replaces_the_secrets_redact_knows(world, monkeypatch):
     plan_id, _ = make_plan(world)
     api = world["api"]
     api.routes[("POST", f"/repos/{REPO}/pulls")] = (500, {"message": "boom"})
     publisher = app_publisher(world)
     with pytest.raises(world["publish"].PublishError):
         publisher.publish(world["conn"], plan_id)
+    old_jwt = bearer(requests_to(api, "GET", f"/repos/{REPO}/installation")[0][2])
     api.routes.update(app_routes(token="ghs_second_token_do_not_leak"))
+    later = time.time() + 30  # a JWT signed in the same second would be identical
+    monkeypatch.setattr(world["app_module"].time, "time", lambda: later)
     publisher.publish(world["conn"], plan_id)
     assert publisher.redact("ghs_second_token_do_not_leak") == "[redacted]"
     assert publisher.redact(APP_TOKEN) == APP_TOKEN  # the first publish's token is gone
+    assert publisher.redact(old_jwt) == old_jwt  # and so is its JWT
 
 
 # -- configuration (C2, C4, D1) ------------------------------------------------
@@ -407,3 +411,22 @@ def test_bot_token_publishing_is_unchanged(world):
     pulls = [r for r in world["api"].requests if r[1].startswith(f"/repos/{REPO}/pulls")]
     assert all(bearer(headers) == BOT_TOKEN for _m, _p, headers, _b in pulls)
     assert publisher.redact(f"x {BOT_TOKEN} y") == "x [redacted] y"
+
+
+def test_a_key_file_the_worker_can_read_through_its_group_is_refused(world, monkeypatch):
+    module = world["publish"]
+    world["key"].chmod(0o640)  # group-readable, as on the box
+    key_group = os.stat(world["key"]).st_gid
+    monkeypatch.setattr(module.os, "getgrouplist", lambda name, gid: [gid, key_group])
+    with pytest.raises(module.PublishError, match="worker .* can read"):
+        module.publisher_from_env(app_env(world))
+
+
+def test_only_a_worker_outside_the_keys_owner_and_group_is_safe(world):
+    readable = world["publish"]._worker_can_read
+    info = os.stat_result((0o100640, 0, 0, 1, 1000, 2000, 10, 0, 0, 0))  # owner 1000, group 2000
+    assert readable(info, 1000, [3000])  # the worker owns it
+    assert readable(info, 1001, [2000])  # the worker is in its group
+    assert not readable(info, 1001, [3000])  # neither
+    owner_only = os.stat_result((0o100600, 0, 0, 1, 1000, 2000, 10, 0, 0, 0))
+    assert not readable(owner_only, 1001, [2000])  # the group can't read it

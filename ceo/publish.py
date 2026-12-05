@@ -255,8 +255,19 @@ def api_request(api: str, timeout: float, method: str, path: str,
         raise PublishError(f"GitHub {method} {path}: response is not JSON") from exc
 
 
-def _check_key_file(path: str) -> None:
-    """C4: a regular file that nobody but its owner and group can use."""
+def _worker_can_read(info: os.stat_result, worker_uid: int, worker_groups: list[int]) -> bool:
+    """Whether a user with this UID and these groups can read a file with ``info``."""
+    mode = info.st_mode
+    if info.st_uid == worker_uid:
+        return bool(mode & 0o400)
+    if info.st_gid in worker_groups:
+        return bool(mode & 0o040)
+    return bool(mode & 0o004)
+
+
+def _check_key_file(path: str, worker: pwd.struct_passwd) -> None:
+    """C4: a regular file that nobody but its owner and group can use, and the
+    worker is neither."""
     try:
         info = os.lstat(path)
     except FileNotFoundError:
@@ -271,6 +282,11 @@ def _check_key_file(path: str) -> None:
         )
     if not os.access(path, os.R_OK):
         raise PublishError(f"CEO can't read CEO_GITHUB_APP_KEY_FILE {path!r}")
+    if _worker_can_read(info, worker.pw_uid, os.getgrouplist(worker.pw_name, worker.pw_gid)):
+        raise PublishError(
+            f"the worker {worker.pw_name!r} can read CEO_GITHUB_APP_KEY_FILE {path!r} "
+            "through its owner or group; make it root:ceo 0640 and keep the worker out of 'ceo'"
+        )
 
 
 def publisher_from_env(env: dict[str, str] | None = None) -> Publisher:
@@ -293,9 +309,10 @@ def publisher_from_env(env: dict[str, str] | None = None) -> Publisher:
                 "CEO_WORKER_USER to run as a different UID"
             )
         try:
-            worker_uid = pwd.getpwnam(worker).pw_uid
+            worker_entry = pwd.getpwnam(worker)
         except KeyError as exc:
             raise PublishError(f"CEO_WORKER_USER {worker!r} does not exist") from exc
+        worker_uid = worker_entry.pw_uid
         if worker_uid == os.getuid():
             raise PublishError(
                 f"CEO_WORKER_USER {worker!r} has CEO's UID; workers must run as "
@@ -303,7 +320,7 @@ def publisher_from_env(env: dict[str, str] | None = None) -> Publisher:
             )
 
     if key_file:
-        _check_key_file(key_file)
+        _check_key_file(key_file, worker_entry)  # set above: a key file requires a worker
 
     if kind == "none":
         return NonePublisher()

@@ -261,19 +261,27 @@ class Orchestrator:
             if self._publish_event(plan["id"], "publish.skipped", approved):
                 return
             before = self._last_event_id()
+            failure = None
             try:
                 self.publisher.publish(self.conn, plan["id"])
             except Exception as exc:  # the none publisher has nothing to fail, but keep the loop alive
-                self._publish_failed(plan, approved, exc, before)
+                failure = exc
+            if failure is not None:
+                self._publish_failed(plan, approved, failure, before)
                 return
             self._record_skipped(plan, approved)
             self.log.append(f"{plan['change']}: publishing skipped (no publisher configured)")
             return
         before = self._last_event_id()
+        failure = None
         try:
             url = self.publisher.publish(self.conn, plan["id"])
         except Exception as exc:
-            self._publish_failed(plan, approved, exc, before)
+            failure = exc
+        if failure is not None:
+            # Outside the except block: if recording the failure fails, its
+            # traceback doesn't chain this error, which can hold secrets.
+            self._publish_failed(plan, approved, failure, before)
             return
         if self._publish_event(plan["id"], "publish.done", approved):
             self.log.append(f"{plan['change']}: published {url}")

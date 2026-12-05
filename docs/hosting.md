@@ -66,8 +66,10 @@ refuses to start, since a worker running as CEO could read them. Without them,
 
 CEO signs a short-lived JWT with the App's private key for each publish, and
 uses it to create an installation token for this repository only, with
-contents and pull requests write. That token expires within an hour and never
-leaves CEO's memory. Signing uses the `openssl` command-line tool.
+contents and pull requests write. That token expires within an hour. CEO
+keeps it in memory, never on disk, and gives it only to the `git` push (through
+that one process's environment) and to its GitHub API calls. Signing uses the
+`openssl` command-line tool.
 
 1. Create the App (your organisation's settings, *Developer settings → GitHub
    Apps → New GitHub App*): no webhook, **Repository permissions** *Contents:
@@ -84,7 +86,10 @@ leaves CEO's memory. Signing uses the `openssl` command-line tool.
    the App's page), `CEO_GITHUB_APP_KEY_FILE=/etc/ceo/github-app.pem`,
    `CEO_GITHUB_BOT=<app-slug>[bot]`, and `CEO_GITHUB_PUSH_TOKEN` empty.
 
-To revoke it, delete the key on the App's page (and the file), or uninstall the App.
+To stop CEO publishing, delete the key on the App's page (and the file), or
+uninstall the App. Deleting the key stops new tokens, but a token already
+issued stays valid until it expires, within the hour. Uninstalling the App
+also removes its access to the repository.
 
 ### As a bot account
 

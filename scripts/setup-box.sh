@@ -197,7 +197,10 @@ blocked_for_worker() {
 check_app_key() {
   local key
   key=$(sed -n 's/^CEO_GITHUB_APP_KEY_FILE=//p' "$1" | tail -n 1)
-  key=${key%\"}; key=${key#\"}
+  case "$key" in  # systemd accepts either quote style
+    \"*\") key=${key#\"}; key=${key%\"} ;;
+    \'*\') key=${key#\'}; key=${key%\'} ;;
+  esac
   [ -n "$key" ] || return 0
   if command -v openssl >/dev/null 2>&1; then ok "openssl is installed (it signs the GitHub App JWT)"
   else bad "openssl isn't installed, so CEO can't sign the GitHub App JWT"; fi
