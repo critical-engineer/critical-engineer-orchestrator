@@ -107,7 +107,8 @@ class GitHubPublisher(Publisher):
 
         try:
             commit = _local_tip(self.path, branch)
-            push_branch(conn, plan_id, self.path, branch, commit, self.token)
+            push_branch(conn, plan_id, self.path, branch, commit, self.token,
+                        approved_sha=approved)
             url = self._open_or_update(conn, plan_id, branch)
         except PublishError as exc:
             if not exc.recorded:  # one publish.failed per failure
@@ -183,7 +184,8 @@ class GitHubPublisher(Publisher):
         return None
 
     def _open_or_update(self, conn, plan_id: int, branch: str) -> str:
-        description = _description(conn, plan_id, branch)
+        # Free text (a denial reason) could quote the token; it never reaches the PR.
+        description = _without_token(_description(conn, plan_id, branch), self.token)
         existing = self._find_pull(branch)
         if existing is not None:
             number = existing.get("number")
@@ -345,15 +347,22 @@ def _remote_tip(path: Path, branch: str, token: str) -> str | None:
     return None
 
 
-def push_branch(conn, plan_id: int, path: str | Path, branch: str, commit: str, token: str) -> str:
-    """Push ``commit`` as ``branch`` with the token's lease, or adopt CEO's own tip."""
+def push_branch(conn, plan_id: int, path: str | Path, branch: str, commit: str, token: str,
+                *, approved_sha: str | None = None) -> str:
+    """Push ``commit`` as ``branch`` with the token's lease, or adopt CEO's own tip.
+
+    A refusal is recorded here, with ``approved_sha`` when given, so the one
+    ``publish.failed`` it leaves says which plan version it was for.
+    """
     path = Path(path)
+    version = {"approved_sha": approved_sha} if approved_sha else {}
     if not branch.startswith("ceo/"):
         record_event(
             conn,
             "publish.failed",
             plan_id=plan_id,
             detail={
+                **version,
                 "branch": branch,
                 "error": "only branches under ceo/ are pushed",
             },
@@ -395,6 +404,7 @@ def push_branch(conn, plan_id: int, path: str | Path, branch: str, commit: str, 
             "publish.failed",
             plan_id=plan_id,
             detail={
+                **version,
                 "branch": branch,
                 "commit": commit,
                 "remote": remote,

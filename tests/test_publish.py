@@ -624,7 +624,9 @@ def test_a_refused_push_records_one_failure(world):
     repos.push_ref(unknown, f"refs/heads/{world['integration']}")
     with pytest.raises(world["publish"].PublishError):
         publisher(world).publish(world["conn"], plan_id)
-    assert len(event_details(world["conn"], "publish.failed")) == 1
+    failed = event_details(world["conn"], "publish.failed")
+    assert len(failed) == 1
+    assert failed[0]["approved_sha"] == repos.base  # attributable to the plan version
 
 
 def test_the_push_publishes_no_tags_even_when_git_would_follow_them(world):
@@ -681,3 +683,16 @@ def test_no_child_process_gets_the_token_in_its_arguments(world, monkeypatch):
     publisher(world).publish(world["conn"], plan_id)
     assert started
     assert all(TOKEN not in arg for argv in started for arg in argv)
+
+
+def test_a_denial_reason_never_puts_the_token_in_the_pr(world):
+    plan_id, commits = make_plan(world)
+    conn = world["conn"]
+    open_gate(conn, plan_id, "high_radius", {"task": "1.1", "commit": commits["1.1"]}, task_id="1.1")
+    gate = conn.execute("SELECT id FROM gates WHERE plan_id = ?", (plan_id,)).fetchone()[0]
+    decide_gate(conn, gate, "denied", route="chat", identity=ME, engineer=ENGINEER,
+                reason=f"the helper's arguments contain {TOKEN}")
+    publisher(world).publish(conn, plan_id)
+    body = pr_body(world["api"])
+    assert TOKEN not in body
+    assert "the helper's arguments contain [redacted]" in body
