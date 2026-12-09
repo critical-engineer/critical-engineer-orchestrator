@@ -50,14 +50,17 @@ else:
 
 
 class PublishError(Exception):
-    recorded = False  # True once push_branch has recorded it as publish.failed
+    recorded = False  # True once push_branch has recorded it as a failure event
     status: int | None = None  # the HTTP status, when GitHub answered with an error
 
 
 class Publisher:
-    """The one operation the loop needs: publish a completed plan."""
+    """The operations the loop needs: show a review and publish a completed plan."""
 
     def publish(self, conn, plan_id: int) -> str | None:
+        raise NotImplementedError
+
+    def show_for_review(self, conn, plan) -> str | None:
         raise NotImplementedError
 
     def redact(self, text: str) -> str:
@@ -80,6 +83,9 @@ class StaticToken:
 
 class NonePublisher(Publisher):
     """Keep results on the box, but record that publishing was skipped (D3)."""
+
+    def show_for_review(self, conn, plan) -> None:
+        return None
 
     def publish(self, conn, plan_id: int) -> None:
         plan = _plan(conn, plan_id)
@@ -135,7 +141,7 @@ class GitHubPublisher(Publisher):
             commit = _local_tip(self.path, branch)
             push_branch(conn, plan_id, self.path, branch, commit, self._current,
                         approved_sha=approved)
-            url = self._open_or_update(conn, plan_id, branch)
+            url = self._open_or_update(conn, plan_id, branch, ready=True)
         except PublishError as exc:
             if not exc.recorded:  # one publish.failed per failure
                 record_event(
@@ -161,6 +167,35 @@ class GitHubPublisher(Publisher):
                 "repo": self.repo,
             },
         )
+        return url
+
+    def show_for_review(self, conn, plan) -> str | None:
+        plan_id = plan["id"]
+        approved = plan["approved_sha"]
+        if not approved:
+            raise PublishError(f"plan {plan_id} is not approved")
+        branch = f"ceo/{plan['change']}/integration"
+
+        try:
+            self._current = self.credentials.token()
+            tip, selected, _gates = _review_state(conn, plan_id, self.path, branch)
+            commit = selected[1] if selected is not None else tip
+            push_branch(conn, plan_id, self.path, branch, commit, self._current,
+                        approved_sha=approved, event_kind="review.failed")
+            url = self._open_or_update(conn, plan_id, branch, draft=True)
+        except PublishError as exc:
+            if not exc.recorded:
+                record_event(
+                    conn,
+                    "review.failed",
+                    plan_id=plan_id,
+                    detail={
+                        "approved_sha": approved,
+                        "branch": branch,
+                        "error": self.redact(str(exc)),
+                    },
+                )
+            raise
         return url
 
     def redact(self, text: str) -> str:
@@ -191,9 +226,10 @@ class GitHubPublisher(Publisher):
                 return pull
         return None
 
-    def _open_or_update(self, conn, plan_id: int, branch: str) -> str:
+    def _open_or_update(self, conn, plan_id: int, branch: str, *,
+                        draft: bool = False, ready: bool = False) -> str:
         # Free text (a denial reason) could quote the token; it never reaches the PR.
-        description = self.redact(_description(conn, plan_id, branch))
+        description = self.redact(_description(conn, plan_id, branch, self.path))
         existing = self._find_pull(branch)
         if existing is not None:
             number = existing.get("number")
@@ -204,7 +240,10 @@ class GitHubPublisher(Publisher):
                 f"/repos/{self.repo}/pulls/{number}",
                 {"body": description},
             )
-            url = updated.get("html_url") if isinstance(updated, dict) else None
+            pull = updated if isinstance(updated, dict) else existing
+            url = pull.get("html_url") if isinstance(pull, dict) else None
+            if ready and existing.get("draft") is True:
+                self._mark_ready(pull.get("node_id") or existing.get("node_id"))
             return url or existing.get("html_url") or ""
 
         plan = _plan(conn, plan_id)
@@ -216,12 +255,24 @@ class GitHubPublisher(Publisher):
                 "head": branch,
                 "base": self.base,
                 "body": description,
+                "draft": draft,
             },
         )
         url = created.get("html_url") if isinstance(created, dict) else None
         if not isinstance(url, str) or not url:
             raise PublishError("GitHub: pull request response has no html_url")
         return url
+
+    def _mark_ready(self, node_id) -> None:
+        if not isinstance(node_id, str) or not node_id:
+            raise PublishError("GitHub: draft pull request has no node_id")
+        query = (
+            "mutation MarkReady($pullRequestId: ID!) {"
+            " markPullRequestReadyForReview(input: {pullRequestId: $pullRequestId})"
+            " { pullRequest { id } } }"
+        )
+        self._request("POST", "/graphql",
+                      {"query": query, "variables": {"pullRequestId": node_id}})
 
 
 def api_request(api: str, timeout: float, method: str, path: str,
@@ -449,7 +500,8 @@ def _remote_tip(path: Path, branch: str, token: str) -> str | None:
 
 
 def push_branch(conn, plan_id: int, path: str | Path, branch: str, commit: str, token: str,
-                *, approved_sha: str | None = None) -> str:
+                *, approved_sha: str | None = None,
+                event_kind: str = "publish.failed") -> str:
     """Push ``commit`` as ``branch`` with the token's lease, or adopt CEO's own tip.
 
     A refusal is recorded here, with ``approved_sha`` when given, so the one
@@ -460,7 +512,7 @@ def push_branch(conn, plan_id: int, path: str | Path, branch: str, commit: str, 
     if not branch.startswith("ceo/"):
         record_event(
             conn,
-            "publish.failed",
+            event_kind,
             plan_id=plan_id,
             detail={
                 **version,
@@ -502,7 +554,7 @@ def push_branch(conn, plan_id: int, path: str | Path, branch: str, commit: str, 
     else:
         record_event(
             conn,
-            "publish.failed",
+            event_kind,
             plan_id=plan_id,
             detail={
                 **version,
@@ -530,7 +582,7 @@ def push_branch(conn, plan_id: int, path: str | Path, branch: str, commit: str, 
             "--no-follow-tags",  # only the branch, even if push.followTags is set
             f"--force-with-lease=refs/heads/{branch}:{lease}",
             "origin",
-            f"refs/heads/{branch}:refs/heads/{branch}",
+            f"{commit}:refs/heads/{branch}",
         ],
         token,
     )
@@ -547,7 +599,55 @@ def push_branch(conn, plan_id: int, path: str | Path, branch: str, commit: str, 
     return commit
 
 
-def _description(conn, plan_id: int, branch: str) -> str:
+def _gate_payload(gate) -> dict:
+    try:
+        payload = json.loads(gate["payload"] or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _open_review_gates(conn, plan_id: int, approved_sha: str) -> list[tuple]:
+    rows = conn.execute(
+        "SELECT * FROM gates WHERE plan_id = ? AND status = 'open'"
+        " AND kind IN ('high_radius', 'unsanctioned_assumption') ORDER BY id",
+        (plan_id,),
+    ).fetchall()
+    gates = []
+    for gate in rows:
+        payload = _gate_payload(gate)
+        commit = payload.get("commit")
+        if not isinstance(commit, str) or not commit:
+            continue
+        if payload.get("approved_sha") != approved_sha:
+            continue
+        gates.append((gate, commit))
+    return gates
+
+
+def _descends(path: Path, ancestor: str, commit: str) -> bool:
+    result = subprocess.run(
+        ["git", *_GIT_SAFE, "-C", str(path), "merge-base", "--is-ancestor",
+         ancestor, commit],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    return result.returncode == 0
+
+
+def _review_state(conn, plan_id: int, path: Path, branch: str):
+    plan = _plan(conn, plan_id)
+    tip = _local_tip(path, branch)
+    gates = [
+        (gate, commit, _descends(path, tip, commit))
+        for gate, commit in _open_review_gates(conn, plan_id, plan["approved_sha"])
+    ]
+    selected = next(((gate, commit) for gate, commit, descends in gates if descends), None)
+    return tip, selected, gates
+
+
+def _description(conn, plan_id: int, branch: str, path: Path | None = None) -> str:
     plan = _plan(conn, plan_id)
     lines = [
         f"## CEO result: {plan['change']}",
@@ -578,6 +678,39 @@ def _description(conn, plan_id: int, branch: str) -> str:
             f"check `{run['check_command']}` exit {run['check_exit']}; "
             f"model `{run['model']}`; cost {run['cost_usd']}"
         )
+
+    lines.extend(["", "### Review", ""])
+    review_gates = []
+    selected = None
+    if path is not None:
+        try:
+            _tip, selected, review_gates = _review_state(conn, plan_id, path, branch)
+        except PublishError:
+            review_gates = []
+    if selected is not None:
+        gate, commit = selected
+        task = f" task {gate['task_id']}" if gate["task_id"] else ""
+        lines.append(
+            f"- Under review: commit `{commit}` — gate **{gate['kind']}**{task}"
+        )
+        for gate, commit, descends in review_gates:
+            if gate["id"] == selected[0]["id"] or not descends:
+                continue
+            task = f" task {gate['task_id']}" if gate["task_id"] else ""
+            lines.append(
+                f"- Waiting to be shown: commit `{commit}` — gate **{gate['kind']}**{task}; "
+                "it appears once the gate above is decided"
+            )
+    for gate, commit, descends in review_gates:
+        if descends:
+            continue
+        task = f" task {gate['task_id']}" if gate["task_id"] else ""
+        lines.append(
+            f"- Built on older work: commit `{commit}` — gate **{gate['kind']}**{task}; "
+            "approving it runs the task again"
+        )
+    if not review_gates:
+        lines.append("- No commit under review.")
 
     lines.extend(["", "### Gates", ""])
     gates = conn.execute(
