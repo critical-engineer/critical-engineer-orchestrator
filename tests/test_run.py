@@ -11,7 +11,7 @@ from fake_http import FakeHttpApi
 
 from ceo.approval import GitHub, PlanRepo
 from ceo.execute import Executor
-from ceo.gates import Engineer, decide_gate
+from ceo.gates import Engineer, decide_gate, open_gate
 from ceo.ledger import open_ledger
 from ceo.notify import InboundBatch
 from ceo.run import Orchestrator
@@ -81,14 +81,25 @@ class FakePublisher:
     def __init__(self, url="https://github.com/critical-engineer/plans/pull/9"):
         self.url = url
         self.calls = []
+        self.review_calls = []
         self.error = None
+        self.review_error = None
         self.token = ""
         self.secrets = []  # what it created this publish, like a GitHub App's JWT and token
+        self.credentials = None
 
     def publish(self, conn, plan_id):
         self.calls.append(plan_id)
         if self.error is not None:
             raise self.error
+        return self.url
+
+    def show_for_review(self, conn, plan):
+        self.review_calls.append(plan["id"])
+        if self.credentials is not None:
+            self.credentials.token()
+        if self.review_error is not None:
+            raise self.review_error
         return self.url
 
     def redact(self, text):
@@ -669,3 +680,143 @@ def test_a_failure_while_recording_a_publish_failure_doesnt_leak_its_secrets(wor
     errors = [row[0] for row in conn.execute("SELECT detail FROM events WHERE kind = 'cycle.error'")]
     assert errors and "recording failed" in errors[0]
     assert minted not in json.dumps(errors)
+
+
+# showing the review pull request from the loop (task 3.1, D2/D4/D5)
+
+
+def test_review_updates_are_skipped_when_nothing_changed(world):
+    from ceo.questions import ask_gate
+
+    orch, conn, chat = world["orch"], world["conn"], world["chat"]
+    orch.cycle()                                   # 1.1 completed; integration branch exists
+    plan = plan_row(conn)
+    tip = git(world["ceo"], "rev-parse", "ceo/greet/integration")
+    conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = '1.2'")
+    conn.commit()
+    definition = conn.execute(
+        "SELECT definition_hash FROM tasks WHERE plan_id = ? AND id = '1.2'", (plan["id"],)
+    ).fetchone()[0]
+    gate = open_gate(
+        conn, plan["id"], "high_radius",
+        {"task": "1.2", "commit": tip, "approved_sha": plan["approved_sha"],
+         "definition_hash": definition}, task_id="1.2",
+    )
+    ask_gate(conn, chat, gate, "Review the commit.", plan="greet")
+
+    class Tokens:
+        uses = 0
+
+        def token(self):
+            self.uses += 1
+            return "ghp_review_token"
+
+    tokens = Tokens()
+    publisher = FakePublisher()
+    publisher.credentials = tokens
+    orch.publisher = publisher
+
+    log = orch.cycle()
+    assert publisher.review_calls == [plan["id"]]
+    assert tokens.uses == 1
+    assert any("showed review pull request" in line for line in log)
+    shown = event_details(conn, "review.shown")
+    assert len(shown) == 1
+    assert shown[0]["tip"] == tip and shown[0]["open"] == [gate] and shown[0]["decided"] == []
+    after = conn.execute("SELECT count(*) FROM events").fetchone()[0]
+
+    for _ in range(3):
+        orch.cycle()
+    assert publisher.review_calls == [plan["id"]]  # no change: no GitHub call
+    assert tokens.uses == 1                        # and no token created
+    new = [
+        kind for event_id, kind in conn.execute("SELECT id, kind FROM events ORDER BY id")
+        if event_id > after and kind != "plan.synced"
+    ]
+    assert new == []                               # and no new review events
+
+
+def test_a_failed_review_is_retried_and_the_link_follows_once(world):
+    from ceo.publish import PublishError
+
+    orch, conn, chat, work = world["orch"], world["conn"], world["chat"], world["work"]
+    yaml_path = work / "openspec" / "changes" / "greet" / "ceo.yaml"
+    yaml_path.write_text(yaml_path.read_text().replace('"1.1": {depends_on: [], blast_radius: low',
+                                                       '"1.1": {depends_on: [], blast_radius: high'))
+    git(work, "commit", "-qam", "1.1 is high radius")
+    git(work, "push", "-q", "origin", "main")
+    merge = git(work, "rev-parse", "HEAD")
+    world["api"].routes[("GET", f"/repos/{REPO}/commits/")] = (200, [
+        {"number": 6, "merged_at": "t", "merge_commit_sha": merge, "base": {"ref": "main"}}])
+    world["api"].routes[("GET", f"/repos/{REPO}/pulls/6")] = (200, {"merged_by": {"login": "driessamyn"}})
+
+    publisher = FakePublisher()
+    publisher.review_error = PublishError("push denied")
+    orch.publisher = publisher
+    orch.executor.publisher = publisher
+
+    log = orch.cycle()
+    assert any("gate:high_radius" in line for line in log)
+    assert publisher.review_calls == [plan_row(conn)["id"]]
+    assert len(event_details(conn, "review.failed")) == 1
+    assert len(event_details(conn, "review.gate_failed")) == 1
+    asked = [m for m in chat.sent if "couldn't be updated" in m]
+    assert len(asked) == 1 and publisher.url not in asked[0]
+
+    publisher.review_error = None
+    log = orch.cycle()
+    assert publisher.review_calls == [plan_row(conn)["id"]] * 2
+    assert any("showed review pull request" in line for line in log)
+    followups = [m for m in chat.sent if publisher.url in m]
+    assert len(followups) == 1 and "pull request" in followups[0].lower()
+    assert len(event_details(conn, "review.gate_followed")) == 1
+
+    after = conn.execute("SELECT coalesce(max(id), 0) FROM events").fetchone()[0]
+    orch.cycle()
+    assert publisher.review_calls == [plan_row(conn)["id"]] * 2
+    assert len([m for m in chat.sent if publisher.url in m]) == 1
+    new = [
+        kind for event_id, kind in conn.execute("SELECT id, kind FROM events ORDER BY id")
+        if event_id > after and kind != "plan.synced"
+    ]
+    assert new == []
+
+
+def test_a_gate_built_on_older_work_is_told_once(world):
+    from ceo.questions import ask_gate
+
+    orch, conn, chat = world["orch"], world["conn"], world["chat"]
+    orch.cycle()                                   # 1.1 completed
+    plan = plan_row(conn)
+    conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = '1.2'")
+    conn.commit()
+    # This gate's commit is the approved base; 1.1 has since been integrated.
+    older = plan["approved_sha"]
+    definition = conn.execute(
+        "SELECT definition_hash FROM tasks WHERE plan_id = ? AND id = '1.2'", (plan["id"],)
+    ).fetchone()[0]
+    gate = open_gate(
+        conn, plan["id"], "high_radius",
+        {"task": "1.2", "commit": older, "approved_sha": older,
+         "definition_hash": definition}, task_id="1.2",
+    )
+    ask_gate(conn, chat, gate, "Review this commit.", plan="greet")
+    publisher = FakePublisher()
+    orch.publisher = publisher
+
+    orch.cycle()
+    stale = [m for m in chat.sent if "built on older work" in m]
+    assert len(stale) == 1 and older in stale[0]
+    assert len(event_details(conn, "review.gate_stale")) == 1
+    assert publisher.review_calls == [plan["id"]]
+    after = conn.execute("SELECT coalesce(max(id), 0) FROM events").fetchone()[0]
+
+    for _ in range(2):
+        orch.cycle()
+    assert len([m for m in chat.sent if "built on older work" in m]) == 1
+    assert publisher.review_calls == [plan["id"]]
+    new = [
+        kind for event_id, kind in conn.execute("SELECT id, kind FROM events ORDER BY id")
+        if event_id > after and kind != "plan.synced"
+    ]
+    assert new == []

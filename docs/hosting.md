@@ -62,6 +62,25 @@ workers: if `CEO_WORKER_USER` is empty or names a user with CEO's own UID, CEO
 refuses to start, since a worker running as CEO could read them. Without them,
 `none` may run with workers as CEO (a local trial).
 
+### The review pull request
+
+The first time a plan has a commit for you to review, CEO opens the plan's one
+pull request as a **draft pull request** from `ceo/<change>/integration` to
+`main`, before you are asked about the gate. Every review gate's chat message
+links to it.
+
+While a review gate is open, the branch shows all approved work plus at most one
+gated commit: the oldest open review gate's commit, when it was built on the
+current approved work. A newer gate's commit waits until the older gate is
+decided. A gated commit built on older work is never shown; the description
+says it was built on older work, and approving it runs the task again. When a
+gate is denied, the branch goes back to the approved work.
+
+The pull request stays a draft until the plan completes; then CEO marks it
+**ready for review** so you can merge it. Gates are still **decided in chat**
+(or through the skill), not on GitHub: an approving review or a comment there
+does not decide a gate.
+
 ### As a GitHub App (recommended)
 
 CEO signs a short-lived JWT with the App's private key for each publish, and

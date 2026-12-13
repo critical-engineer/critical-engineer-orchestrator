@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from ceo.execute import Executor, TaskSpec
-from ceo.gates import Engineer, decide_gate
+from ceo.gates import Engineer, decide_gate, open_gate
 from ceo.ledger import open_ledger
 from ceo.workers import Sandbox, WorkResult
 
@@ -52,6 +52,25 @@ class FakeChannel:
 
     def send(self, message):
         self.sent.append(message)
+
+
+@dataclass
+class ReviewPublisher:
+    """A publisher that shows a review without touching a real GitHub."""
+
+    url: str = "https://github.com/critical-engineer/plans/pull/11"
+    error: BaseException | None = None
+    token: str = ""
+    calls: list = field(default_factory=list)
+
+    def show_for_review(self, conn, plan):
+        self.calls.append(plan["id"])
+        if self.error is not None:
+            raise self.error
+        return self.url
+
+    def redact(self, text):
+        return text.replace(self.token, "[redacted]") if self.token else text
 
 
 class RecordingSandbox(Sandbox):
@@ -727,3 +746,72 @@ def test_an_attempt_fails_if_old_workspaces_cant_be_removed(setup, monkeypatch):
     reason = setup["conn"].execute(
         "SELECT json_extract(detail, '$.reason') FROM events WHERE kind = 'task.attempt_failed'").fetchone()[0]
     assert "couldn't remove old workspaces" in reason
+
+
+# review pull request (task 3.1, D4)
+
+
+def test_a_review_gate_is_shown_before_its_question(setup):
+    channel, publisher = FakeChannel(), ReviewPublisher()
+    high = TaskSpec("1.1", "Write hello", "grep -q hello hello.txt", "high")
+    ex = executor(setup, FakeWorker(files={"hello.txt": "hello\n"}),
+                  channel=channel, publisher=publisher)
+
+    assert ex.run_task(plan(setup), high) == "gate:high_radius"
+    [gate] = gates(setup)
+    commit = json.loads(gate["payload"])["commit"]
+    assert publisher.calls == [1]
+    assert publisher.url in channel.sent[-1] and commit in channel.sent[-1]
+    shown = [
+        json.loads(row[0])
+        for row in setup["conn"].execute("SELECT detail FROM events WHERE kind = 'review.shown'")
+    ]
+    assert len(shown) == 1
+    assert shown[0]["open"] == [gate["id"]] and shown[0]["decided"] == []
+
+
+def test_a_review_publish_failure_still_asks_with_a_note(setup):
+    from ceo.publish import PublishError
+
+    token = "ghp_review_secret_do_not_leak"
+    channel = FakeChannel()
+    publisher = ReviewPublisher(error=PublishError(f"push denied for {token}"), token=token)
+    high = TaskSpec("1.1", "Write hello", "grep -q hello hello.txt", "high")
+    ex = executor(setup, FakeWorker(files={"hello.txt": "hello\n"}),
+                  channel=channel, publisher=publisher)
+
+    assert ex.run_task(plan(setup), high) == "gate:high_radius"
+    [gate] = gates(setup)
+    commit = json.loads(gate["payload"])["commit"]
+    message = channel.sent[-1]
+    assert "couldn't be updated" in message and commit in message
+    assert token not in message
+    assert publisher.calls == [1]
+    failed = [
+        row[0]
+        for row in setup["conn"].execute("SELECT detail FROM events WHERE kind = 'review.failed'")
+    ]
+    assert len(failed) == 1 and token not in failed[0]
+    assert setup["conn"].execute(
+        "SELECT count(*) FROM events WHERE kind = 'review.gate_failed'").fetchone()[0] == 1
+
+
+def test_a_gate_that_is_not_the_one_shown_says_when_its_commit_appears(setup):
+    conn = setup["conn"]
+    conn.execute("INSERT INTO tasks (plan_id, id) VALUES (1, '0.9')")
+    conn.commit()
+    approved = plan(setup)["approved_sha"]
+    older = open_gate(
+        conn, 1, "high_radius",
+        {"task": "0.9", "commit": approved, "approved_sha": approved}, task_id="0.9",
+    )
+    channel, publisher = FakeChannel(), ReviewPublisher()
+    high = TaskSpec("1.1", "Write hello", "grep -q hello hello.txt", "high")
+    ex = executor(setup, FakeWorker(files={"hello.txt": "hello\n"}),
+                  channel=channel, publisher=publisher)
+
+    assert ex.run_task(plan(setup), high) == "gate:high_radius"
+    message = channel.sent[-1]
+    assert older in [gate["id"] for gate in gates(setup)]
+    assert publisher.url in message
+    assert "older gate" in message and "appears once" in message
