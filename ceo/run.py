@@ -33,6 +33,7 @@ Configuration (environment, usually from the settings file):
 """
 
 import fcntl
+import json
 import os
 import signal
 import sqlite3
@@ -45,11 +46,17 @@ from pathlib import Path
 
 from ceo.approval import GitHub, PlanRepo, check_plan
 from ceo.budget import cap_from_env, check_budget
-from ceo.execute import Executor, TaskSpec
+from ceo.execute import Executor, TaskSpec, integration_branch
 from ceo.gates import Engineer
 from ceo.ledger import ledger_path, open_ledger, record_event
 from ceo.notify import Channel, ChannelError, channel_from_env, notify
-from ceo.publish import NonePublisher, Publisher, publisher_from_env
+from ceo.publish import (
+    NonePublisher,
+    Publisher,
+    publisher_from_env,
+    record_review_shown,
+    review_snapshot,
+)
 from ceo.questions import ask_gate, delivered, poll_once, resend
 from ceo.sync import SyncError, sync_change
 from ceo.tasks import load_tasks
@@ -163,6 +170,8 @@ class Orchestrator:
         # tasks back to run again; do that before choosing what's ready.
         if self.executor.ensure_integration(plan):
             self.log.append(f"{change}: re-approved; completed tasks will run again")
+
+        self._maybe_show_review(plan)
 
         # Every cycle, so threshold alerts go out even when nothing is ready;
         # it only stops dispatch.
@@ -297,6 +306,180 @@ class Orchestrator:
             detail={"approved_sha": approved, "url": url},
         )
         self.log.append(f"{plan['change']}: published {url}")
+
+    def _maybe_show_review(self, plan: sqlite3.Row) -> None:
+        """Keep the review pull request on the desired state (D2, D5).
+
+        Only ask the publisher when the review may have changed since the last
+        successful update: the integration tip, the open review gates, or a
+        review gate's decision. A failure is retried each cycle until it works.
+        """
+        branch = integration_branch(plan["change"])
+        snapshot = review_snapshot(self.conn, plan["id"], self.repo.path, branch)
+        self._notify_stale_review_gates(plan, snapshot)
+        if self.publisher is None or isinstance(self.publisher, NonePublisher):
+            return
+        row = self.conn.execute(
+            "SELECT id, detail FROM events WHERE plan_id = ? AND kind = 'review.shown'"
+            " ORDER BY id DESC LIMIT 1",
+            (plan["id"],),
+        ).fetchone()
+        last, last_id = None, 0
+        if row is not None:
+            last_id = row["id"]
+            try:
+                last = json.loads(row["detail"] or "{}")
+            except (TypeError, ValueError):
+                last = {}
+        # No review gate has ever been shown and none exists: there is no
+        # review pull request to keep in step with.
+        if not snapshot["open"] and not snapshot["decided"] and last is None:
+            return
+        failure = self.conn.execute(
+            "SELECT coalesce(max(id), 0) FROM events WHERE plan_id = ? AND kind = 'review.failed'",
+            (plan["id"],),
+        ).fetchone()[0]
+        failed_since = failure > last_id
+        changed = (
+            last is None
+            or last.get("approved_sha") != plan["approved_sha"]
+            or failed_since
+            or any(last.get(key) != snapshot[key] for key in ("tip", "open", "decided"))
+        )
+        if not changed:
+            if last is not None and last.get("url"):
+                # A failed gate may have been shown by a later gate's update;
+                # its link follow-up still has to go out once.
+                self._send_review_follow_ups(plan, snapshot, last.get("url"))
+            return
+        before = self._last_event_id()
+        try:
+            url = self.publisher.show_for_review(self.conn, plan)
+        except Exception as exc:  # C4: never blocks a gate or the cycle
+            self._review_failed(plan, exc, before)
+            return
+        record_review_shown(self.conn, snapshot, url)
+        self.log.append(f"{plan['change']}: showed review pull request {url}")
+        self._send_review_follow_ups(plan, snapshot, url)
+
+    def _review_failed(self, plan: sqlite3.Row, exc: BaseException, before: int) -> None:
+        redact = getattr(self.publisher, "redact", str)
+        error = redact(str(exc))
+        recorded = self.conn.execute(
+            "SELECT 1 FROM events WHERE plan_id = ? AND kind = 'review.failed' AND id > ?",
+            (plan["id"], before),
+        ).fetchone()
+        if not recorded:
+            record_event(
+                self.conn,
+                "review.failed",
+                plan_id=plan["id"],
+                detail={
+                    "approved_sha": plan["approved_sha"],
+                    "branch": integration_branch(plan["change"]),
+                    "error": error,
+                },
+            )
+        self.log.append(f"{plan['change']}: review failed ({error}); will retry")
+
+    def _review_note(self, snapshot: dict, gate_id: int) -> str:
+        shown = snapshot["selected"]
+        shown_commit = shown[1] if shown is not None else snapshot["tip"]
+        current = next(
+            ((gate, commit, descends) for gate, commit, descends in snapshot["gates"]
+             if gate["id"] == gate_id),
+            None,
+        )
+        if current is None:
+            return ""
+        commit, descends = current[1], current[2]
+        if shown_commit == commit:
+            return ""
+        if not descends:
+            return (
+                f"\n\nCommit {commit} was built on older work; the pull request shows "
+                f"{shown_commit or 'the approved work'}. Approving it runs the task again."
+            )
+        if shown_commit:
+            return (
+                f"\n\nThe pull request shows commit {shown_commit}, for an older gate; "
+                f"this commit appears once that gate is decided."
+            )
+        return ""
+
+    def _send_review_follow_ups(self, plan: sqlite3.Row, snapshot: dict, url: str | None) -> None:
+        rows = self.conn.execute(
+            "SELECT g.id, g.task_id FROM gates g WHERE g.plan_id = ? AND g.status = 'open'"
+            " AND g.kind IN ('high_radius', 'unsanctioned_assumption')"
+            " AND EXISTS (SELECT 1 FROM events e WHERE e.plan_id = g.plan_id"
+            "  AND e.kind = 'review.gate_failed' AND json_extract(e.detail, '$.gate') = g.id)"
+            " AND NOT EXISTS (SELECT 1 FROM events e WHERE e.plan_id = g.plan_id"
+            "  AND e.kind = 'review.gate_followed' AND json_extract(e.detail, '$.gate') = g.id)"
+            " ORDER BY g.id",
+            (plan["id"],),
+        ).fetchall()
+        for gate in rows:
+            note = self._review_note(snapshot, gate["id"])
+            text = f"The pull request for {plan['change']} is now available: {url}{note}"
+            if self._send_gate_follow_up(plan, gate["id"], gate["task_id"], text):
+                record_event(
+                    self.conn,
+                    "review.gate_followed",
+                    plan_id=plan["id"],
+                    task_id=gate["task_id"],
+                    detail={"gate": gate["id"], "url": url},
+                )
+
+    def _notify_stale_review_gates(self, plan: sqlite3.Row, snapshot: dict) -> None:
+        for gate, commit, descends in snapshot["gates"]:
+            if descends:
+                continue
+            already = self.conn.execute(
+                "SELECT 1 FROM events WHERE plan_id = ? AND kind = 'review.gate_stale'"
+                " AND json_extract(detail, '$.gate') = ?",
+                (plan["id"], gate["id"]),
+            ).fetchone()
+            if already:
+                continue
+            shown = snapshot["selected"]
+            shown_commit = shown[1] if shown is not None else snapshot["tip"]
+            text = (
+                f"Commit {commit} for gate {gate['kind']} of {plan['change']} was built on "
+                f"older work; the pull request shows {shown_commit or 'the approved work'}. "
+                "Approving it runs the task again."
+            )
+            if self._send_gate_follow_up(plan, gate["id"], gate["task_id"], text):
+                record_event(
+                    self.conn,
+                    "review.gate_stale",
+                    plan_id=plan["id"],
+                    task_id=gate["task_id"],
+                    detail={"gate": gate["id"], "commit": commit},
+                )
+
+    def _send_gate_follow_up(
+        self, plan: sqlite3.Row, gate_id: int, task_id: str | None, text: str
+    ) -> bool:
+        if self.channel is None:
+            return False
+        question = self.conn.execute(
+            "SELECT id FROM questions WHERE gate_id = ? ORDER BY id DESC LIMIT 1", (gate_id,)
+        ).fetchone()
+        try:
+            if question is not None:
+                notify(
+                    self.conn, self.channel, "question", text,
+                    plan_id=plan["id"], plan=plan["change"], task_id=task_id,
+                    question_id=question[0], gate=True,
+                )
+            else:
+                notify(
+                    self.conn, self.channel, "blocked", text,
+                    plan_id=plan["id"], plan=plan["change"], task_id=task_id,
+                )
+        except ChannelError:
+            return False
+        return True
 
     def _record_skipped(self, plan: sqlite3.Row, approved: str) -> None:
         if not self._publish_event(plan["id"], "publish.skipped", approved):
@@ -440,6 +623,7 @@ def from_env(env: dict[str, str] | None = None) -> Orchestrator:
         max_attempts=int(env.get("CEO_MAX_ATTEMPTS", "2")),
         escalation_model=env.get("CEO_ESCALATION_MODEL") or None,
         channel=channel,
+        publisher=publisher,
     )
     return Orchestrator(
         conn=conn,

@@ -647,6 +647,62 @@ def _review_state(conn, plan_id: int, path: Path, branch: str):
     return tip, selected, gates
 
 
+def review_snapshot(conn, plan_id: int, path: str | Path, branch: str) -> dict:
+    """What the review pull request should show now, and what it last showed.
+
+    ``open`` and ``decided`` are the plan's review gate IDs for this approved
+    version, so a caller can tell whether another update is needed without
+    asking GitHub.
+    """
+    plan = _plan(conn, plan_id)
+    approved = plan["approved_sha"]
+    path = Path(path)
+    try:
+        tip = _local_tip(path, branch)
+    except PublishError:
+        tip = None
+    open_gates = _open_review_gates(conn, plan_id, approved)
+    decided = [
+        gate["id"]
+        for gate in conn.execute(
+            "SELECT * FROM gates WHERE plan_id = ? AND status <> 'open'"
+            " AND kind IN ('high_radius', 'unsanctioned_assumption') ORDER BY id",
+            (plan_id,),
+        )
+        if _gate_payload(gate).get("approved_sha") == approved
+    ]
+    gates = [
+        (gate, commit, tip is not None and _descends(path, tip, commit))
+        for gate, commit in open_gates
+    ]
+    selected = next(((gate, commit) for gate, commit, descends in gates if descends), None)
+    return {
+        "plan_id": plan_id,
+        "approved_sha": approved,
+        "tip": tip,
+        "open": [gate["id"] for gate, _commit in open_gates],
+        "decided": decided,
+        "gates": gates,
+        "selected": selected,
+    }
+
+
+def record_review_shown(conn, snapshot: dict, url: str | None) -> None:
+    """Record exactly what a successful review update showed (D4, D5)."""
+    record_event(
+        conn,
+        "review.shown",
+        plan_id=snapshot["plan_id"],
+        detail={
+            "approved_sha": snapshot["approved_sha"],
+            "tip": snapshot["tip"],
+            "open": snapshot["open"],
+            "decided": snapshot["decided"],
+            "url": url,
+        },
+    )
+
+
 def _description(conn, plan_id: int, branch: str, path: Path | None = None) -> str:
     plan = _plan(conn, plan_id)
     lines = [
