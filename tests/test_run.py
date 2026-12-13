@@ -82,6 +82,8 @@ class FakePublisher:
         self.url = url
         self.calls = []
         self.error = None
+        self.show_calls = []
+        self.show_error = None
         self.token = ""
         self.secrets = []  # what it created this publish, like a GitHub App's JWT and token
 
@@ -89,6 +91,12 @@ class FakePublisher:
         self.calls.append(plan_id)
         if self.error is not None:
             raise self.error
+        return self.url
+
+    def show_for_review(self, conn, plan):
+        self.show_calls.append(plan["id"])
+        if self.show_error is not None:
+            raise self.show_error
         return self.url
 
     def redact(self, text):
@@ -669,3 +677,88 @@ def test_a_failure_while_recording_a_publish_failure_doesnt_leak_its_secrets(wor
     errors = [row[0] for row in conn.execute("SELECT detail FROM events WHERE kind = 'cycle.error'")]
     assert errors and "recording failed" in errors[0]
     assert minted not in json.dumps(errors)
+
+
+# review gates keep the pull request in step with the plan (task 3.1, D2, D4, D5)
+
+
+def make_review_plan(world, tasks: str, ceo_yaml: str, *, number: int) -> None:
+    """Merge a new plan version with review gates, approved by the engineer."""
+    work = world["work"]
+    git(work, "checkout", "-q", "-b", f"review-{number}", "main")
+    change = work / "openspec" / "changes" / "greet"
+    (change / "tasks.md").write_text(tasks)
+    (change / "ceo.yaml").write_text(ceo_yaml)
+    git(work, "add", "-A")
+    git(work, "commit", "-q", "-m", f"plan review {number}")
+    git(work, "checkout", "-q", "main")
+    git(work, "merge", "-q", "--no-ff", "-m", f"Merge review {number}", f"review-{number}")
+    git(work, "push", "-q", "origin", "main")
+    merge = git(work, "rev-parse", "HEAD")
+    world["api"].routes[("GET", f"/repos/{REPO}/commits/")] = (200, [
+        {"number": number, "merged_at": "t", "merge_commit_sha": merge, "base": {"ref": "main"}}])
+    world["api"].routes[("GET", f"/repos/{REPO}/pulls/{number}")] = (
+        200, {"merged_by": {"login": "driessamyn"}})
+
+
+def test_a_failed_review_update_is_retried_and_its_link_follows_once(world):
+    from ceo.publish import PublishError
+
+    token = "ghp_review_secret_do_not_leak"
+    publisher = FakePublisher()
+    publisher.token = token
+    publisher.show_error = PublishError(f"push denied for {token}")
+    world["orch"].publisher = publisher
+    make_review_plan(
+        world,
+        "# Tasks\n\n## 1. Greet\n\n- [ ] 1.1 Write hello.txt\n- [ ] 1.2 Write bye.txt\n",
+        'tasks:\n  "1.1": {depends_on: [], blast_radius: high, check: "grep -q hello hello.txt"}\n'
+        '  "1.2": {depends_on: ["1.1"], blast_radius: low, check: "grep -q bye bye.txt"}\n',
+        number=6,
+    )
+    orch, conn, chat = world["orch"], world["conn"], world["chat"]
+
+    assert "greet: task 1.1 -> gate:high_radius" in orch.cycle()
+    assert len(publisher.show_calls) == 1
+    questions = [m for m in chat.sent if "Approval needed (high_radius)" in m]
+    assert len(questions) == 1 and "couldn't be updated" in questions[0]
+    assert token not in questions[0]
+    assert len(event_details(conn, "review.failed")) == 1
+    assert token not in json.dumps(event_details(conn, "review.failed"))
+
+    log = orch.cycle()
+    assert len(publisher.show_calls) == 2
+    assert any("review update failed" in line and "will retry" in line for line in log)
+    assert not [m for m in chat.sent if publisher.url in m]
+
+    publisher.show_error = None
+    orch.cycle()
+    assert len(publisher.show_calls) == 3
+    follow_ups = [m for m in chat.sent if publisher.url in m]
+    assert len(follow_ups) == 1 and "now updated" in follow_ups[0]
+    assert len(event_details(conn, "review.followup")) == 1
+
+    orch.cycle()
+    assert len([m for m in chat.sent if publisher.url in m]) == 1  # not again
+
+
+def test_a_gate_that_turns_out_to_be_built_on_older_work_gets_one_follow_up(world):
+    publisher = FakePublisher()
+    world["orch"].publisher = publisher
+    make_review_plan(
+        world,
+        "# Tasks\n\n## 1. Greet\n\n- [ ] 1.1 Write hello.txt\n- [ ] 1.2 Write bye.txt\n",
+        'tasks:\n  "1.1": {depends_on: [], blast_radius: high, check: "grep -q hello hello.txt"}\n'
+        '  "1.2": {depends_on: [], blast_radius: low, check: "grep -q bye bye.txt"}\n',
+        number=7,
+    )
+    orch, conn, chat = world["orch"], world["conn"], world["chat"]
+
+    assert "greet: task 1.1 -> gate:high_radius" in orch.cycle()
+    assert "greet: task 1.2 -> completed" in orch.cycle()
+    older = [m for m in chat.sent if "built on older work" in m]
+    assert len(older) == 1 and "runs the task again" in older[0]
+    assert len(event_details(conn, "review.older_work")) == 1
+
+    orch.cycle()
+    assert len([m for m in chat.sent if "built on older work" in m]) == 1  # once

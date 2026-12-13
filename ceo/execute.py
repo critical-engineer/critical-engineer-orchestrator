@@ -31,6 +31,7 @@ from typing import Any
 from ceo.gates import open_gate
 from ceo.ledger import append_event, record_event
 from ceo.notify import Channel, ChannelError, notify
+from ceo.publish import NonePublisher
 from ceo.questions import ask_gate
 from ceo.workers import Sandbox, build_prompt
 from ceo.workspace import (
@@ -78,6 +79,7 @@ class Executor:
     escalation_model: str | None = None
     check_timeout: float = 900
     channel: Channel | None = None
+    publisher: Any = None
     _after_gate: int | None = dataclasses.field(default=None, init=False, repr=False)
 
     # -- one attempt -------------------------------------------------------
@@ -345,12 +347,131 @@ class Executor:
                 return f"gate:{kind}"
         gate_id = open_gate(self.conn, plan["id"], kind, payload, task_id=task.id)
         self._set_status(plan["id"], task.id, "blocked")
+        summary = self._with_review(plan, task.id, gate_id, kind, payload, summary)
         if self.channel is not None:
             try:
                 ask_gate(self.conn, self.channel, gate_id, summary, plan=plan["change"])
             except ChannelError:
                 pass  # recorded as notify.failed; the gate stays open and is listed by the skill
         return f"gate:{kind}"
+
+    def _review_gates(self, plan: sqlite3.Row) -> list[tuple]:
+        """Open review gates for this plan version, oldest first."""
+        rows = self.conn.execute(
+            "SELECT * FROM gates WHERE plan_id = ? AND status = 'open'"
+            " AND kind IN ('high_radius', 'unsanctioned_assumption') ORDER BY id",
+            (plan["id"],),
+        ).fetchall()
+        gates = []
+        for gate in rows:
+            try:
+                payload = json.loads(gate["payload"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            commit = payload.get("commit") if isinstance(payload, dict) else None
+            if not isinstance(commit, str) or not commit:
+                continue
+            if payload.get("approved_sha") != plan["approved_sha"]:
+                continue
+            gates.append((gate, commit))
+        return gates
+
+    def _review_state(self, plan: sqlite3.Row):
+        """The integration tip, the gate the pull request shows, and every open gate."""
+        tip = branch_tip(self.repo, integration_branch(plan["change"]))
+        gates = [
+            (gate, commit, tip is None or is_ancestor(self.repo, tip, commit))
+            for gate, commit in self._review_gates(plan)
+        ]
+        selected = next(((gate, commit) for gate, commit, descends in gates if descends), None)
+        return tip, selected, gates
+
+    def _with_review(self, plan: sqlite3.Row, task_id: str, gate_id: int, kind: str,
+                     payload: dict, summary: str) -> str:
+        """Add the pull request link and what it shows to a review gate's question."""
+        commit = payload.get("commit")
+        if kind not in ("high_radius", "unsanctioned_assumption") or not commit:
+            return summary
+        if self.publisher is None or isinstance(self.publisher, NonePublisher):
+            return summary
+        before = self._last_event_id()
+        url, failure = None, None
+        try:
+            url = self.publisher.show_for_review(self.conn, plan)
+        except Exception as exc:  # C4: never block or decide the gate
+            failure = exc
+        notes = []
+        if failure is not None:
+            redact = getattr(self.publisher, "redact", None)
+            error = redact(str(failure)) if callable(redact) else str(failure)
+            self._record_review_failure(plan, task_id, gate_id, commit, error, before)
+            self._record_review_event("review.pending", plan, task_id, gate_id, commit)
+            notes.append(f"The pull request couldn't be updated ({error}); CEO will retry it.")
+        elif url:
+            notes.append(f"Review pull request: {url}")
+            notes.append(f"Commit under review: {commit}")
+        else:
+            return summary
+
+        tip, selected, _gates = self._review_state(plan)
+        descends = tip is None or is_ancestor(self.repo, tip, commit)
+        if not descends:
+            notes.append(
+                "This commit was built on older work, so the pull request does not show it: "
+                "approving it runs the task again on the current work."
+            )
+            self._record_review_event("review.older_work", plan, task_id, gate_id, commit)
+        elif selected is not None and selected[0]["id"] != gate_id:
+            notes.append(
+                f"This commit appears in the pull request once the earlier gate's commit "
+                f"({selected[1]}) is decided."
+            )
+        return summary + "\n\n" + "\n".join(notes)
+
+    def _last_event_id(self) -> int:
+        return self.conn.execute("SELECT coalesce(max(id), 0) FROM events").fetchone()[0]
+
+    def _record_review_failure(self, plan: sqlite3.Row, task_id: str, gate_id: int,
+                               commit: str, error: str, before: int) -> None:
+        recorded = self.conn.execute(
+            "SELECT 1 FROM events WHERE plan_id = ? AND kind = 'review.failed' AND id > ?",
+            (plan["id"], before),
+        ).fetchone()
+        if not recorded:  # the publisher records its own failures; a custom one may not
+            record_event(
+                self.conn,
+                "review.failed",
+                plan_id=plan["id"],
+                task_id=task_id,
+                detail={
+                    "approved_sha": plan["approved_sha"],
+                    "branch": integration_branch(plan["change"]),
+                    "gate": gate_id,
+                    "commit": commit,
+                    "error": error,
+                },
+            )
+
+    def _record_review_event(self, kind: str, plan: sqlite3.Row, task_id: str,
+                             gate_id: int, commit: str) -> None:
+        existing = self.conn.execute(
+            "SELECT 1 FROM events WHERE kind = ? AND json_extract(detail, '$.gate') = ?",
+            (kind, gate_id),
+        ).fetchone()
+        if existing:
+            return
+        record_event(
+            self.conn,
+            kind,
+            plan_id=plan["id"],
+            task_id=task_id,
+            detail={
+                "approved_sha": plan["approved_sha"],
+                "branch": integration_branch(plan["change"]),
+                "gate": gate_id,
+                "commit": commit,
+            },
+        )
 
     def _has_current_gate(self, plan: sqlite3.Row, task_id: str, definition: str | None) -> bool:
         """Is there a gate for this approved plan and task definition?"""

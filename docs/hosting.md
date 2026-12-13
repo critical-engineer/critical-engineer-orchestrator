@@ -100,6 +100,27 @@ A bot token still works: a GitHub fine-grained personal access token scoped to
 nothing else. It stays valid until it expires or is revoked, which is why the
 App is recommended.
 
+### Review pull requests
+
+The first time a plan has a commit for the engineer to review (a high-blast-radius
+task, or a task that made unsanctioned assumptions), CEO opens the plan's draft
+pull request from `ceo/<change>/integration` to `main` and links it from that
+gate's chat message. The same draft pull request is reused for every later
+review and at completion, so a plan never gets a second one.
+
+While a review gate is open, the branch shows all approved work plus, at most,
+one gated commit: the oldest open gate's commit, and only when it was built on
+the current approved work. A commit built on older work is never shown; the
+pull request description and the gate's message say so, and approving it runs
+the task again. When the gate is decided the branch moves back to the approved
+work (or, after an approval, keeps the now-integrated commit), and the next
+waiting gate's commit is shown if it qualifies.
+
+The pull request stays a draft until the plan completes. Only then does CEO mark
+it ready for review for the final merge. Gates are still decided in chat or
+through the skill: reviewing on GitHub does not approve a gate, and the pull
+request cannot be merged while unapproved work is in it.
+
 ## Known gaps
 
 - Data that is world-readable (e.g. a media library under `/media` or `/mnt`) can be read by the

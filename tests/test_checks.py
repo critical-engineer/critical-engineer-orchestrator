@@ -54,6 +54,25 @@ class FakeChannel:
         self.sent.append(message)
 
 
+class FakePublisher:
+    """Records review shows; can fail with a secret to test redaction."""
+
+    def __init__(self, url="https://github.com/r/plans/pull/9", error=None):
+        self.url = url
+        self.error = error
+        self.token = ""
+        self.shows = []
+
+    def show_for_review(self, conn, plan):
+        self.shows.append(plan["id"])
+        if self.error is not None:
+            raise self.error
+        return self.url
+
+    def redact(self, text):
+        return text.replace(self.token, "[redacted]") if self.token else text
+
+
 class RecordingSandbox(Sandbox):
     def __init__(self):
         super().__init__(user=None)
@@ -727,3 +746,79 @@ def test_an_attempt_fails_if_old_workspaces_cant_be_removed(setup, monkeypatch):
     reason = setup["conn"].execute(
         "SELECT json_extract(detail, '$.reason') FROM events WHERE kind = 'task.attempt_failed'").fetchone()[0]
     assert "couldn't remove old workspaces" in reason
+
+
+# review gates link to the pull request (task 3.1, D4)
+
+
+def test_a_review_gate_question_links_the_pull_request_and_commit(setup):
+    channel = FakeChannel()
+    publisher = FakePublisher()
+    high = TaskSpec("1.1", "Write hello", "grep -q hello hello.txt", "high")
+    ex = executor(setup, FakeWorker(files={"hello.txt": "hello\n"}),
+                  channel=channel, publisher=publisher)
+    assert ex.run_task(plan(setup), high) == "gate:high_radius"
+    payload = json.loads(gates(setup)[0]["payload"])
+    assert publisher.shows == [1]
+    assert publisher.url in channel.sent[-1]
+    assert payload["commit"] in channel.sent[-1]
+
+
+def test_a_failed_review_is_recorded_and_the_gate_is_still_asked(setup):
+    channel = FakeChannel()
+    token = "ghp_review_secret_do_not_leak"
+    publisher = FakePublisher(error=RuntimeError(f"push denied for {token}"))
+    publisher.token = token
+    high = TaskSpec("1.1", "Write hello", "grep -q hello hello.txt", "high")
+    ex = executor(setup, FakeWorker(files={"hello.txt": "hello\n"}),
+                  channel=channel, publisher=publisher)
+    assert ex.run_task(plan(setup), high) == "gate:high_radius"
+    assert len(gates(setup)) == 1
+    assert "couldn't be updated" in channel.sent[-1]
+    assert token not in channel.sent[-1]
+    failed = setup["conn"].execute(
+        "SELECT detail FROM events WHERE kind = 'review.failed'"
+    ).fetchall()
+    assert len(failed) == 1 and token not in failed[0][0]
+
+
+def test_a_later_gate_says_its_commit_follows_the_shown_gate(setup):
+    channel = FakeChannel()
+    publisher = FakePublisher()
+    ex = executor(setup, FakeWorker(files={"hello.txt": "hello\n"}),
+                  channel=channel, publisher=publisher)
+    repo = setup["repo"]
+    approved = git(repo, "rev-parse", "HEAD")
+    tree = git(repo, "rev-parse", "HEAD^{tree}")
+    older = subprocess.run(["git", "-C", str(repo), "commit-tree", tree, "-p", approved,
+                            "-m", "older review"], check=True, capture_output=True, text=True).stdout.strip()
+    newer = subprocess.run(["git", "-C", str(repo), "commit-tree", tree, "-p", older,
+                            "-m", "newer review"], check=True, capture_output=True, text=True).stdout.strip()
+    assert ex._gate(plan(setup), TASK, "high_radius",
+                    {"task": "1.1", "commit": older, "check": TASK.check}, "High") == "gate:high_radius"
+    setup["conn"].execute("INSERT INTO tasks (plan_id, id) VALUES (1, '1.2')")
+    setup["conn"].commit()
+    second = TaskSpec("1.2", "More work", "true", "high")
+    assert ex._gate(plan(setup), second, "high_radius",
+                    {"task": "1.2", "commit": newer, "check": "true"}, "High") == "gate:high_radius"
+    assert "once the earlier gate's commit" in channel.sent[-1]
+    assert older in channel.sent[-1]
+
+
+def test_a_gate_built_on_older_work_is_never_shown_and_says_so(setup):
+    channel = FakeChannel()
+    publisher = FakePublisher()
+    ex = executor(setup, FakeWorker(files={"hello.txt": "hello\n"}),
+                  channel=channel, publisher=publisher)
+    repo = setup["repo"]
+    approved = git(repo, "rev-parse", "HEAD")
+    tree = git(repo, "rev-parse", "HEAD^{tree}")
+    old_base = subprocess.run(["git", "-C", str(repo), "commit-tree", tree, "-p", approved,
+                               "-m", "old base"], check=True, capture_output=True, text=True).stdout.strip()
+    tip = subprocess.run(["git", "-C", str(repo), "commit-tree", tree, "-p", approved,
+                          "-m", "new tip"], check=True, capture_output=True, text=True).stdout.strip()
+    git(repo, "branch", "--force", "ceo/demo/integration", tip)
+    assert ex._gate(plan(setup), TASK, "high_radius",
+                    {"task": "1.1", "commit": old_base, "check": TASK.check}, "High") == "gate:high_radius"
+    assert "built on older work" in channel.sent[-1]
+    assert "runs the task again" in channel.sent[-1]

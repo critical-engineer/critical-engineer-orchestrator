@@ -33,6 +33,7 @@ Configuration (environment, usually from the settings file):
 """
 
 import fcntl
+import json
 import os
 import signal
 import sqlite3
@@ -45,7 +46,7 @@ from pathlib import Path
 
 from ceo.approval import GitHub, PlanRepo, check_plan
 from ceo.budget import cap_from_env, check_budget
-from ceo.execute import Executor, TaskSpec
+from ceo.execute import Executor, TaskSpec, integration_branch
 from ceo.gates import Engineer
 from ceo.ledger import ledger_path, open_ledger, record_event
 from ceo.notify import Channel, ChannelError, channel_from_env, notify
@@ -55,7 +56,7 @@ from ceo.sync import SyncError, sync_change
 from ceo.tasks import load_tasks
 from ceo.validate import load_ceo_entries
 from ceo.workers import Sandbox, worker_from_env
-from ceo.workspace import export
+from ceo.workspace import branch_tip, export, is_ancestor
 
 
 @dataclass
@@ -164,6 +165,11 @@ class Orchestrator:
         if self.executor.ensure_integration(plan):
             self.log.append(f"{change}: re-approved; completed tasks will run again")
 
+        # D2, D5: keep the review branch in step with decided and open gates,
+        # and retry a failed review update, every cycle.
+        self.executor.publisher = self.publisher
+        self._review_cycle(plan)
+
         # Every cycle, so threshold alerts go out even when nothing is ready;
         # it only stops dispatch.
         budget = check_budget(self.conn, self.budget_usd, alert=self._alert)
@@ -182,6 +188,155 @@ class Orchestrator:
             return
         outcome = self.executor.run_task(plan, specs[task_id])
         self.log.append(f"{change}: task {task_id} -> {outcome}")
+        if outcome == "completed":
+            # The integration tip moved: recompute what the review branch shows.
+            self._review_cycle(plan)
+
+    def _review_gates(self, plan: sqlite3.Row, *, open_only: bool) -> list[tuple]:
+        """Review gates with a commit for this plan version, oldest first."""
+        query = (
+            "SELECT * FROM gates WHERE plan_id = ?"
+            " AND kind IN ('high_radius', 'unsanctioned_assumption')"
+        )
+        if open_only:
+            query += " AND status = 'open'"
+        query += " ORDER BY id"
+        gates = []
+        for gate in self.conn.execute(query, (plan["id"],)):
+            try:
+                payload = json.loads(gate["payload"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            commit = payload.get("commit") if isinstance(payload, dict) else None
+            if not isinstance(commit, str) or not commit:
+                continue
+            if payload.get("approved_sha") != plan["approved_sha"]:
+                continue
+            gates.append((gate, commit))
+        return gates
+
+    def _review_event(self, kind: str, gate_id: int) -> bool:
+        return self.conn.execute(
+            "SELECT 1 FROM events WHERE kind = ? AND json_extract(detail, '$.gate') = ?",
+            (kind, gate_id),
+        ).fetchone() is not None
+
+    def _review_cycle(self, plan: sqlite3.Row) -> None:
+        """Move the remote review branch to its desired state and follow up (D2, D4, D5)."""
+        if self.publisher is None or isinstance(self.publisher, NonePublisher):
+            return
+        if not self._review_gates(plan, open_only=False):
+            return
+        approved = plan["approved_sha"]
+        if self._publish_event(plan["id"], "publish.done", approved):
+            return
+        before = self._last_event_id()
+        url, failure = None, None
+        try:
+            url = self.publisher.show_for_review(self.conn, plan)
+        except Exception as exc:  # C4: a review update never blocks a gate or a cycle
+            failure = exc
+        if failure is not None:
+            redact = getattr(self.publisher, "redact", None)
+            error = redact(str(failure)) if callable(redact) else str(failure)
+            self._record_review_failure(plan, error, before)
+            self._follow_up_older_work(plan)
+            self.log.append(f"{plan['change']}: review update failed ({error}); will retry")
+            return
+        if url is None:
+            return
+        self._follow_up_review_links(plan, url)
+        self._follow_up_older_work(plan)
+
+    def _record_review_failure(self, plan: sqlite3.Row, error: str, before: int) -> None:
+        recorded = self.conn.execute(
+            "SELECT 1 FROM events WHERE plan_id = ? AND kind = 'review.failed' AND id > ?",
+            (plan["id"], before),
+        ).fetchone()
+        if not recorded:  # the publisher records its own failures; a custom one may not
+            record_event(
+                self.conn,
+                "review.failed",
+                plan_id=plan["id"],
+                detail={
+                    "approved_sha": plan["approved_sha"],
+                    "branch": integration_branch(plan["change"]),
+                    "error": error,
+                },
+            )
+
+    def _question_for(self, gate_id: int):
+        return self.conn.execute(
+            "SELECT id FROM questions WHERE gate_id = ? ORDER BY id DESC LIMIT 1", (gate_id,)
+        ).fetchone()
+
+    def _answer_follow_up(self, plan: sqlite3.Row, gate, summary: str) -> bool:
+        """Send a message about an open gate, tied to its question when there is one."""
+        if self.channel is None:
+            return False
+        question = self._question_for(gate["id"])
+        try:
+            if question is None:
+                notify(self.conn, self.channel, "blocked", summary,
+                       plan_id=plan["id"], plan=plan["change"], task_id=gate["task_id"])
+            else:
+                notify(self.conn, self.channel, "question", summary,
+                       plan_id=plan["id"], plan=plan["change"], task_id=gate["task_id"],
+                       question_id=question[0], gate=True)
+        except ChannelError:
+            return False
+        return True
+
+    def _follow_up_review_links(self, plan: sqlite3.Row, url: str) -> None:
+        """Once a failed review update succeeds, send each waiting gate its link once."""
+        for gate, commit in self._review_gates(plan, open_only=True):
+            if self._review_event("review.followup", gate["id"]):
+                continue
+            if not self._review_event("review.pending", gate["id"]):
+                continue
+            summary = (
+                f"The pull request for {plan['change']} is now updated: {url}\n"
+                f"Review commit {commit} for gate {gate['kind']}"
+                + (f" (task {gate['task_id']})." if gate["task_id"] else ".")
+            )
+            if not self._answer_follow_up(plan, gate, summary):
+                continue
+            record_event(
+                self.conn,
+                "review.followup",
+                plan_id=plan["id"],
+                task_id=gate["task_id"],
+                detail={"gate": gate["id"], "commit": commit, "url": url},
+            )
+            self.log.append(f"{plan['change']}: sent the review link for gate {gate['id']}")
+
+    def _follow_up_older_work(self, plan: sqlite3.Row) -> None:
+        """Tell the engineer when an open gate's commit no longer builds on the branch tip."""
+        if self.channel is None:
+            return
+        branch = integration_branch(plan["change"])
+        tip = branch_tip(self.executor.repo, branch)
+        for gate, commit in self._review_gates(plan, open_only=True):
+            if tip is not None and is_ancestor(self.executor.repo, tip, commit):
+                continue
+            if self._review_event("review.older_work", gate["id"]):
+                continue
+            summary = (
+                f"Commit {commit} for gate {gate['kind']}"
+                + (f" (task {gate['task_id']})" if gate["task_id"] else "")
+                + f" was built on older work. The pull request does not show it; "
+                f"it shows the current work on {branch}. Approving it runs the task again."
+            )
+            if not self._answer_follow_up(plan, gate, summary):
+                continue
+            record_event(
+                self.conn,
+                "review.older_work",
+                plan_id=plan["id"],
+                task_id=gate["task_id"],
+                detail={"gate": gate["id"], "commit": commit},
+            )
+            self.log.append(f"{plan['change']}: gate {gate['id']} was built on older work; told the engineer")
 
     def _sync(self, plan: sqlite3.Row) -> tuple[dict[str, TaskSpec], dict[str, list[str]]]:
         """Sync the approved version and return its task specs and dependencies."""
@@ -440,6 +595,7 @@ def from_env(env: dict[str, str] | None = None) -> Orchestrator:
         max_attempts=int(env.get("CEO_MAX_ATTEMPTS", "2")),
         escalation_model=env.get("CEO_ESCALATION_MODEL") or None,
         channel=channel,
+        publisher=publisher,
     )
     return Orchestrator(
         conn=conn,
